@@ -19,7 +19,7 @@ dependencies = [
   "torchvision==0.20.1",
   "psycopg[binary]>=3.3.2",
   "endoreg-db",
-  "lx-dtypes>=0.1.5",
+  "lx-dtypes==0.7.1",
   "gdown>=5.2.0",
   "pytest-xdist>=3.8.0",
   "pytest-cov>=7.0.0",
@@ -146,28 +146,13 @@ exclude = [
 ]
 
 [tool.uv]
-# Resolve for macOS, Linux and Windows
-environments = [
-
-  "sys_platform=='linux'",
-
-]
-
-conflicts = [
-  [
-    { package = "endoreg-db" },
-    { package = "lx-dtypes", extra = "dev" },
-  ],
-]
+environments = ["sys_platform=='linux'"]
 
 [tool.uv.workspace]
-members = [
-    "libs/lx-data-models",
-    "libs/endoreg-db",
-]
+members = ["libs/endoreg-db"]
+exclude = ["libs/lx-data-models"]
 
 [tool.uv.sources]
-lx-dtypes = { workspace = true }
 endoreg-db = { workspace = true }
 
 [tool.coverage.run]
