@@ -1,6 +1,6 @@
 [project]
 name = "lx-ai-module"
-version = "0.1.4"
+version = "0.2.0b1"
 authors = [
   {name = "Thomas J. Lux", email = "lux_t1@ukw.de"},
 ]
@@ -27,7 +27,7 @@ dependencies = [
   "pre-commit>=4.6.0",
 ]
 
-description = "Database module based on lx-dtypes for research data management."
+description = "PyTorch-based training framework for endoscopic image classification with Endoreg DB integration."
 keywords = [
   "medical",
   "data-models",
