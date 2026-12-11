@@ -26,25 +26,75 @@ The framework provides an end-to-end pipeline covering:
 
 ---
 
-## Refactor Branch and Package Release
 
-| Property | Value |
-|---|---|
-| Branch | `refactor` |
-| Package | `lx-ai-module` |
-| Version | `0.2.0b1` |
-| Release stage | Beta |
-| Python | 3.12 |
-| Training framework | PyTorch |
-| Database integration | Django ORM |
+## Branches and PyPI Releases
 
-### PyPI
+LX-AI is distributed through PyPI under the package name
+`lx-ai-module`.
 
-Refactor branch release:
+The following releases represent different development stages
+of the LX-AI framework.
+
+### Release History
+
+| Branch | Version | Release Stage | PyPI |
+|---|---|---|---|
+| `prototype` | `0.1.4` | Previous prototype release | [PyPI 0.1.4](https://pypi.org/project/lx-ai-module/0.1.4/) |
+| `refactor` | `0.2.0b1` | Refactored beta release | [PyPI 0.2.0b1](https://pypi.org/project/lx-ai-module/0.2.0b1/) |
+
+### Prototype Release — v0.1.4
+
+The previous prototype release provides the original LX-AI
+training framework, including:
+
+- PostgreSQL and SQLite database workflows.
+- Legacy JSONL data integration.
+- Multi-label image classification.
+- GastroNet ResNet50 and standard model backbones.
+- Focal loss and unknown-label masking.
+- Persistent video bucket assignments.
+- Deterministic dataset splitting.
+- Model training, evaluation and metadata export.
+
+PyPI:
+
+https://pypi.org/project/lx-ai-module/0.1.4/
+
+Installation:
+
+```bash
+python -m pip install "lx-ai-module==0.1.4"
+```
+
+### Refactor Release — v0.2.0b1
+
+The refactor release introduces a modular architecture and
+improved integration with Endoreg DB while retaining the
+existing LX-AI training capabilities.
+
+Major improvements include:
+
+- Modular Endoreg DB integration.
+- Django ORM-based database repositories.
+- Repository factories and explicit integration contracts.
+- Data transfer objects and database model mappers.
+- Dependency injection for database and media operations.
+- PostgreSQL development and production workflows.
+- Optimized annotation retrieval.
+- Deferred loading of large video timeline metadata.
+- Temporal frame sampling.
+- On-demand frame materialization.
+- Canonical PTS-based frame extraction.
+- Protected encrypted media access.
+- Media export readiness and SHA-256 integrity verification.
+- Environment-scoped development plaintext media support.
+- Improved runtime storage configuration.
+
+PyPI:
 
 https://pypi.org/project/lx-ai-module/0.2.0b1/
 
-Install the specific refactor release:
+Installation:
 
 ```bash
 python -m pip install "lx-ai-module==0.2.0b1"
@@ -56,10 +106,37 @@ Alternatively, using UV:
 uv pip install "lx-ai-module==0.2.0b1"
 ```
 
-The version is explicitly specified because this is a beta release.
+The version is explicitly specified because this is a beta
+pre-release.
 
-The source branch may contain improvements and test updates that
-were committed after the published package was built.
+### Current Prototype Branch
+
+The refactor implementation has been integrated into the
+prototype branch through a fast-forward merge.
+
+The updated prototype branch now includes the refactored
+architecture, subsequent implementation improvements,
+expanded regression tests and updated documentation.
+
+The historical PyPI release `0.1.4` remains available for
+compatibility with previous workflows.
+
+The published refactor release `0.2.0b1` represents the
+package at the time of its publication. Subsequent source
+changes are not automatically included in that release.
+
+### Verify Installed Version
+
+```bash
+python -c "from importlib.metadata import version; print(version('lx-ai-module'))"
+```
+
+### Verify Package Import
+
+```bash
+python -c "import lx_ai; print('lx_ai imported successfully')"
+```
+
 
 ---
 
