@@ -73,6 +73,7 @@ class DjangoORMRepository:
                     "frame__video",
                     "label",
                 )
+                .defer("frame__video__meta")
             )
             rows: list[dict[str, Any]] = []
 
