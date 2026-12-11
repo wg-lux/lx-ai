@@ -140,9 +140,49 @@ python -c "import lx_ai; print('lx_ai imported successfully')"
 
 ---
 
+
+
+## Production Workflow and Preflight Guide
+
+Before deploying or running LX-AI with a production PostgreSQL
+database, review the complete production workflow and preflight guide.
+
+**[LX-AI Production Workflow and Preflight Guide](./LX_AI_Production_Workflow_and_Preflight.md)**
+
+This guide provides a structured technical reference for developers,
+ML engineers, platform engineers and production operators.
+
+It covers:
+
+- Runtime configuration and dependency compatibility.
+- PostgreSQL connectivity and database schema requirements.
+- Endoreg DB models, database relationships and dataset membership.
+- LabelSet configuration and annotation compatibility.
+- Processed video availability and media export readiness.
+- Encrypted media access and SHA-256 integrity verification.
+- Canonical PTS timelines and frame coordinate validation.
+- Training YAML configuration and environment variables.
+- Temporal sampling and on-demand frame materialization.
+- Dataset construction and video-level leakage prevention.
+- Model training, evaluation and artifact persistence.
+- Integration contracts, DTOs and repository responsibilities.
+- Known failure scenarios, diagnostic commands and troubleshooting.
+- Production readiness checks and deployment review gates.
+
+The document explains the complete PostgreSQL-to-model training
+workflow, including prerequisites, execution stages, expected
+outputs and validation requirements.
+
+Complete the applicable preflight checks before launching
+production training.
+
+---
+
+
 ## Table of Contents
 
 - [Core Capabilities](#core-capabilities)
+- [Production Workflow and Preflight Guide](#production-workflow-and-preflight-guide)
 - [New Refactor Implementation](#new-refactor-implementation)
 - [Architecture](#architecture)
 - [Design Principles](#design-principles)
