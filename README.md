@@ -35,12 +35,13 @@ LX-AI is distributed through PyPI under the package name
 The following releases represent different development stages
 of the LX-AI framework.
 
-### Release History
+## PyPI Releases
 
-| Branch | Version | Release Stage | PyPI |
+| Branch | Version | Description | PyPI |
 |---|---|---|---|
-| `prototype` | `0.1.4` | Previous prototype release | [PyPI 0.1.4](https://pypi.org/project/lx-ai-module/0.1.4/) |
-| `refactor` | `0.2.0b1` | Refactored beta release | [PyPI 0.2.0b1](https://pypi.org/project/lx-ai-module/0.2.0b1/) |
+| `prototype` | `0.1.4` | Original prototype implementation | [PyPI](https://pypi.org/project/lx-ai-module/0.1.4/) |
+| `prototype` | `0.1.5` | Updated prototype with integrated refactor architecture | [PyPI](https://pypi.org/project/lx-ai-module/0.1.5/) |
+| `refactor` | `0.2.0b1` | Refactored beta implementation | [PyPI](https://pypi.org/project/lx-ai-module/0.2.0b1/) |
 
 ### Prototype Release — v0.1.4
 
