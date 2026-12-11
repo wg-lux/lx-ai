@@ -8,6 +8,8 @@ from .settings_base import *  # noqa: F403,F401
 config = load_config()
 
 DEBUG = False
+# Production must never use the development plaintext exception.
+LX_AI_ALLOW_PLAINTEXT_DEV_MEDIA = False
 
 
 DATABASES = {

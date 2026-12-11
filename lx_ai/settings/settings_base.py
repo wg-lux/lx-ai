@@ -114,3 +114,8 @@ else:
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 CONF_DIR.mkdir(parents=True, exist_ok=True)
 FRAME_DIR.mkdir(parents=True, exist_ok=True)
+
+
+# Explicit opt-in for local plaintext development media.
+# Disabled by default for all environments.
+LX_AI_ALLOW_PLAINTEXT_DEV_MEDIA = False

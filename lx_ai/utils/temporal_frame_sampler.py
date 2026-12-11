@@ -56,10 +56,10 @@ def _make_frame_groups(annotations: list[dict[str, Any]]) -> list[FrameGroup]:
 
     for (video_id, frame_id), anns in grouped.items():
         frame = _ann_frame(anns[0])
-        frame_number = frame.get("frame_number") or anns[0].get("frame_number")
+        frame_number = frame.get("frame_number")
 
         if frame_number is None:
-            continue
+            frame_number = anns[0].get("frame_number")
 
         positives = frozenset(
             label_id

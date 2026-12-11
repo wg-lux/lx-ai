@@ -1,12 +1,19 @@
 from __future__ import annotations
-
 import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING
+import hashlib
 
+from django.conf import settings
+from django.core.files.storage import FileSystemStorage
+from endoreg_db.services.hub.deployment import get_deployment_role
+from endoreg_db.services.media.export_policy import (
+    assert_video_media_export_ready,
+)
+from endoreg_db.utils.paths import get_runtime_paths
 from endoreg_db.utils.encryption.encrypted import MAGIC
 from endoreg_db.utils.filesystem.file_operations import (
     ensure_directory,
@@ -28,7 +35,253 @@ def _path_is_encrypted(path: Path) -> bool:
         return False
 
 
-def _field_file_is_encrypted(video: VideoFile, source_path: Path | None) -> bool:
+def _resolve_dev_plaintext_video(
+    video: VideoFile,
+) -> Path | None:
+    """
+    Resolve explicitly permitted local plaintext development media.
+
+    Production and encrypted artifacts retain the existing
+    protected storage workflow.
+    """
+
+    if not getattr(
+        settings,
+        "LX_AI_ALLOW_PLAINTEXT_DEV_MEDIA",
+        False,
+    ):
+        return None
+
+    if not settings.DEBUG:
+        return None
+
+    if os.environ.get("DJANGO_SETTINGS_MODULE") != ("lx_ai.settings.settings_dev"):
+        return None
+
+    if get_deployment_role() != "standalone":
+        return None
+
+    processed_file = video.processed_file
+
+    if not processed_file or not processed_file.name:
+        return None
+
+    from endoreg_db.export.frames.export_frames_with_labels import (
+        _resolve_processed_video_source_path,
+    )
+
+    source_path = _resolve_processed_video_source_path(video)
+
+    if source_path is None:
+        return None
+
+    source_path = source_path.resolve(strict=True)
+
+    allowed_root = get_runtime_paths().anonym_video.resolve(strict=True)
+
+    if not source_path.is_relative_to(allowed_root):
+        raise ValueError(
+            "Development video is outside the permitted "
+            f"processed-video directory: video_id={video.pk}"
+        )
+
+    if not source_path.is_file():
+        raise FileNotFoundError(f"Processed video is not a regular file: {source_path}")
+
+    with source_path.open("rb") as source:
+        header = source.read(12)
+
+    # Encrypted artifacts must use the existing storage workflow.
+    if header.startswith(MAGIC):
+        return None
+
+    # Restrict this development exception to MP4 artifacts.
+    if source_path.suffix.lower() != ".mp4":
+        return None
+
+    # Check the expected ISO Base Media File Format signature.
+    if len(header) < 12 or header[4:8] != b"ftyp":
+        raise ValueError(f"Unrecognized plaintext MP4: video_id={video.pk}")
+
+    return source_path
+
+
+def _assert_dev_plaintext_video_ready(
+    video: VideoFile,
+    source_path: Path,
+) -> str:
+    """
+    Verify local development media without initializing
+    encrypted storage.
+
+    Preserve the shared Endoreg DB approval policy and
+    independently verify the actual plaintext content.
+    """
+
+    # Retain all existing approval and readiness checks.
+    canonical_hash = assert_video_media_export_ready(
+        video,
+        verify_content=False,
+    )
+
+    # Perform actual content verification directly against
+    # the resolved plaintext artifact.
+    with source_path.open("rb") as source:
+        actual_hash = hashlib.file_digest(
+            source,
+            "sha256",
+        ).hexdigest()
+
+    if actual_hash != canonical_hash:
+        raise ValueError(
+            "Development plaintext video integrity check failed: "
+            f"video_id={video.pk}, "
+            f"expected={canonical_hash}, "
+            f"actual={actual_hash}"
+        )
+
+    return canonical_hash
+
+
+'''@contextmanager
+def _validated_processed_video_path(
+    video: VideoFile,
+) -> Iterator[Path]:
+    """
+    Select the permitted media workflow and validate the
+    artifact before making it available for extraction.
+    """
+
+    dev_path = _resolve_dev_plaintext_video(video)
+
+    if dev_path is not None:
+        canonical_hash = _assert_dev_plaintext_video_ready(
+            video,
+            dev_path,
+        )
+
+        print(
+            "[FRAME MATERIALIZATION] "
+            f"Development plaintext video={video.pk}"
+        )
+
+        print(
+            "[FRAME MATERIALIZATION] "
+            f"Content integrity verified: {canonical_hash}"
+        )
+
+        yield dev_path
+        return
+
+    # Preserve the existing encrypted/production workflow.
+    assert_video_media_export_ready(video)
+
+    with plaintext_processed_video_path(video) as source_path:
+        yield source_path'''
+
+
+@contextmanager
+def _validated_processed_video_path(
+    video: VideoFile,
+) -> Iterator[Path]:
+    """
+    Select the permitted media workflow and validate the
+    artifact before making it available for extraction.
+
+    For explicitly permitted plaintext development media,
+    temporarily associate the processed FieldFile instance
+    with local filesystem storage.
+
+    Production storage and canonical timeline verification
+    remain unchanged.
+    """
+
+    dev_path = _resolve_dev_plaintext_video(video)
+
+    if dev_path is not None:
+        canonical_hash = _assert_dev_plaintext_video_ready(
+            video,
+            dev_path,
+        )
+
+        processed_file = video.processed_file
+
+        # Preserve the original storage association.
+        original_storage = processed_file.storage
+
+        # Resolve the storage root from the existing runtime
+        # configuration rather than a hardcoded machine path.
+        storage_root = get_runtime_paths().anonym_video.resolve(strict=True).parent
+
+        local_storage = FileSystemStorage(
+            location=str(storage_root),
+        )
+
+        # Ensure the database-relative file reference resolves
+        # to exactly the artifact that was already validated.
+        resolved_storage_path = Path(local_storage.path(processed_file.name)).resolve(
+            strict=True
+        )
+
+        if resolved_storage_path != dev_path:
+            raise ValueError(
+                "Development storage path mismatch: "
+                f"video_id={video.pk}, "
+                f"expected={dev_path}, "
+                f"resolved={resolved_storage_path}"
+            )
+
+        print(f"[FRAME MATERIALIZATION] Development plaintext video={video.pk}")
+
+        print(f"[FRAME MATERIALIZATION] Content integrity verified: {canonical_hash}")
+
+        try:
+            # Change only this FieldFile instance.
+            # Do not change the Django model field definition
+            # or global storage configuration.
+            processed_file.storage = local_storage
+
+            print(
+                "[FRAME MATERIALIZATION] Scoped development filesystem storage active"
+            )
+
+            yield dev_path
+
+        finally:
+            # Restore the original storage even when extraction
+            # raises an exception or training is interrupted.
+            processed_file.storage = original_storage
+
+        return
+
+    # Preserve the existing encrypted/production workflow.
+    assert_video_media_export_ready(video)
+
+    with plaintext_processed_video_path(video) as source_path:
+        yield source_path
+
+
+def _field_file_is_encrypted(
+    video: VideoFile,
+    source_path: Path | None,
+) -> bool:
+    processed_file = getattr(video, "processed_file", None)
+    storage = getattr(processed_file, "storage", None)
+
+    if processed_file and storage and hasattr(storage, "is_encrypted"):
+        try:
+            return bool(storage.is_encrypted(processed_file.name))
+
+        except (OSError, ValueError, NotImplementedError):
+            # Fall back to checking the local file's encryption header.
+            pass
+
+    return bool(
+        source_path and source_path.exists() and _path_is_encrypted(source_path)
+    )
+
+
+"""def _field_file_is_encrypted(video: VideoFile, source_path: Path | None) -> bool:
     processed_file = getattr(video, "processed_file", None)
     storage = getattr(processed_file, "storage", None)
 
@@ -41,7 +294,7 @@ def _field_file_is_encrypted(video: VideoFile, source_path: Path | None) -> bool
 
     return bool(
         source_path and source_path.exists() and _path_is_encrypted(source_path)
-    )
+    )"""
 
 
 def _encryption_key_configured() -> bool:
@@ -162,7 +415,6 @@ def materialize_frames_for_lxai_annotations(
     overwrite: bool = False,
 ) -> dict[int, str]:
     from endoreg_db.export.frames.export_frames_with_labels import (
-        _assert_video_media_export_ready,
         _extract_and_move_transcoded_frames,
         _frame_pk_filename,
     )
@@ -176,12 +428,16 @@ def materialize_frames_for_lxai_annotations(
     - endoreg-db export readiness checks
     - endoreg-db encrypted storage decryption helper
     - endoreg-db FFmpeg frame extraction/mapping helper
+
+      Supports explicitly permitted local plaintext
+    development media while preserving the existing
+    protected production media workflow.
     """
     root = ensure_directory(Path(output_root))
 
     annotations = (
         ImageClassificationAnnotation.objects.filter(pk__in=annotation_ids)
-        .select_related("frame", "frame__video")
+        .select_related("frame")
         .order_by("frame__video_id", "frame_id", "id")
     )
 
@@ -202,12 +458,9 @@ def materialize_frames_for_lxai_annotations(
         return {}
 
     for video in VideoFile.objects.filter(pk__in=video_frame_pks.keys()).order_by("pk"):
-        _assert_video_media_export_ready(video)
-
         frame_dir = ensure_directory(root / f"video_{video.pk}")
-        # tmp_dir = ensure_directory(frame_dir / f"lx_ai_transcode_tmp_{uuid.uuid4().hex}")
 
-        with plaintext_processed_video_path(video) as source_path:
+        with _validated_processed_video_path(video) as source_path:
             _extract_and_move_transcoded_frames(
                 video,
                 source_path=source_path,
