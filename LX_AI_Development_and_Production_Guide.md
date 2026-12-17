@@ -1425,3 +1425,142 @@ Inspect archive contents with unzip -l and tar -tzf (or Python zipfile/tarfile),
 - [ ] Keep operational deployment, database migrations, media approval and model promotion separate from this training command.
 
 **Validation record:** The project maintainer confirms successful development and production runs, including multiple datasets and multiple videos, and passing validation/tests. The detailed example log documents one development execution. The source-traced instructions, configuration options and maintenance checks in this handbook support onboarding and future regression prevention. No source code, Git branch, PyPI release, database, model or clinical media was changed in preparing the documentation.
+
+
+## 16. Running LX-AI as a Luxnix Service
+
+LX-AI can run as a production service on Luxnix-managed NixOS
+machines using the existing PostgreSQL database, protected media
+storage, encryption configuration and pretrained model checkpoint.
+
+### 16.1 Example: Enable LX-AI on gc-09
+
+Open the following file in the Luxnix repository:
+
+```text
+ansible/inventory/host_vars/gc-09.yml
+```
+
+Add `endoreg-client.lxAi` to the existing host roles and configure
+the protected media directory:
+
+```yaml
+host_roles:
+  custom_packages.baseDevelopment: "true"
+  endoreg-client.defaultCenterKey: "university_hospital_wuerzburg"
+  endoreg-client.lxAi: "true"
+
+host_services:
+  luxnix.lxAiLocal.runtime.protectedDataDir: '"/var/lib/lx-annotate/data"'
+```
+
+Preserve all other host configurations.
+
+The Endoreg client role must already be enabled, either directly
+or through inherited configuration.
+
+This follows the existing LX-AI configuration on gs-02.
+
+### 16.2 Relevant Luxnix files
+
+| File | Purpose |
+|---|---|
+| `ansible/inventory/host_vars/<hostname>.yml` | Enable LX-AI for the target machine |
+| `modules/nixos/roles/endoreg-client/lx-ai.nix` | Configure repository branch, database and pretrained checkpoint URL |
+| `modules/nixos/services/lx-ai-local/default.nix` | Implement the training service |
+| `modules/nixos/services/lx-ai-local/runtime-paths.nix` | Configure storage and training output paths |
+
+### 16.3 Generate and deploy the configuration
+
+From the Luxnix repository:
+
+```bash
+devenv tasks run autoconf:check
+
+devenv tasks run autoconf:generate
+
+nix eval '.#nixosConfigurations.gc-09.config.services.luxnix.lxAiLocal.enable'
+```
+
+Expected result: `true`.
+
+Review the generated changes before deployment.
+
+```bash
+devenv shell check-connectivity gc-09
+
+devenv shell safe-switch gc-09
+```
+
+### 16.4 Start training manually
+
+Enabling LX-AI installs the service but does not automatically
+start training. The service is intentionally configured with
+`Type = "oneshot"` and `wantedBy = [ ];`.
+
+Connect to the configured machine:
+
+```bash
+ssh gc-09
+```
+
+Start training:
+
+```bash
+sudo systemctl start --no-block lx-ai-boot.service
+```
+
+Monitor the logs:
+
+```bash
+sudo journalctl -u lx-ai-boot.service -f
+```
+
+Check the service status:
+
+```bash
+systemctl status lx-ai-boot.service
+```
+
+Verify successful completion:
+
+```bash
+systemctl show lx-ai-boot.service -p Result -p ExecMainStatus
+```
+
+Expected result:
+
+```text
+Result=success
+ExecMainStatus=0
+```
+
+An inactive service after successful completion is normal.
+
+### 16.5 Training configuration and outputs
+
+The service uses:
+
+```text
+/var/endoreg-service-user/lx-ai/lx_ai/ai_model_config/train_sandbox_postgres.yaml
+```
+
+Modify this YAML in the LX-AI source repository to select the
+datasets, labelset, model architecture, sampling parameters,
+bucket policy and training hyperparameters.
+
+| Artifact | Location relative to `/var/endoreg-service-user/lx-ai/` |
+|---|---|
+| Environment configuration | `.env.systemd` |
+| Generated frames | `data/frames/generated/` |
+| Pretrained checkpoint | `data/model_training/checkpoints/` |
+| Trained models and reports | `data/model_training/runs/` |
+| Bucket snapshots | `data/model_training/buckets/` |
+| Persistent bucket registry | `data/model_training/bucket_registry/video_bucket_registry.json` |
+
+The service automatically prepares the repository, dependencies,
+runtime environment and pretrained checkpoint before launching
+training.
+
+The same procedure applies to gs-02 and other Luxnix machines
+where LX-AI has been enabled.
