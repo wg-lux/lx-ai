@@ -148,7 +148,7 @@ python -c "import lx_ai; print('lx_ai imported successfully')"
 Before deploying or running LX-AI with a production PostgreSQL
 database, review the complete production workflow and preflight guide.
 
-**[LX-AI Production Workflow and Preflight Guide](./LX_AI_Production_Workflow_and_Preflight.md)**
+**[LX-AI Production Workflow and Preflight Guide](./LX_AI_Development_and_Production_Guide.md)**
 
 This guide provides a structured technical reference for developers,
 ML engineers, platform engineers and production operators.
