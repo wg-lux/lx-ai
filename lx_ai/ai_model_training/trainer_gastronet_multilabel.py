@@ -1,50 +1,51 @@
 # lx_ai/ai_model_training/trainer_gastronet_multilabel.py
 from __future__ import annotations
 
+import io
 import json
+import math
 import random
 from pathlib import Path
+from time import perf_counter
 from typing import Any, Dict, List, Optional, Sequence, Tuple, TypedDict, cast
 
 import numpy as np
 import torch
+from endoreg_db.utils.file_operations import atomic_write_file
 from torch.optim.lr_scheduler import CosineAnnealingLR
 from torch.utils.data import DataLoader
 
+from lx_ai.ai_model.losses import TrainingFocalLoss, compute_class_weights
+from lx_ai.ai_model.model_backbones import create_multilabel_model
 from lx_ai.ai_model_config.config import TrainingConfig
-
 from lx_ai.ai_model_dataset.dataset import (
     EndoMultiLabelDataset,
     MultiLabelDatasetSpec,
 )
-from lx_ai.utils.data_loader_for_model_input import build_dataset_for_training
-
-from lx_ai.ai_model.model_backbones import create_multilabel_model
-from lx_ai.ai_model.losses import compute_class_weights, focal_loss_with_mask
 from lx_ai.ai_model_matrics.metrics import (
     compute_metrics,
     compute_pos_only_metrics,
     compute_pos_only_metrics_per_label,
 )
-
+from lx_ai.data_validation import write_data_validation_report
+from lx_ai.data_validation.distribution_report import (
+    print_data_validation_report_to_console,
+)
 from lx_ai.training.bucket_logic import build_bucket_key, compute_bucket
 from lx_ai.training.bucket_snapshot import save_bucket_snapshot
-
+from lx_ai.utils.data_loader_for_model_input import build_dataset_for_training
 from lx_ai.utils.logging_utils import (
+    _BOLD,
+    _CYAN,
+    _MAGENTA,
+    _style,
     decision_section,
     decision_subsection,
+    event,
     kv,
     soft_line,
     subsection,
     table_header,
-    _style,
-    _BOLD,
-    _CYAN,
-    _MAGENTA,
-)
-from lx_ai.data_validation import write_data_validation_report
-from lx_ai.data_validation.distribution_report import (
-    print_data_validation_report_to_console,
 )
 
 
@@ -547,7 +548,55 @@ def _has_any_known_negative(targets: torch.Tensor, masks: torch.Tensor) -> bool:
     return bool(((m == 1) & (t == 0)).any().item())
 
 
-def train_gastronet_multilabel(config: TrainingConfig) -> TrainResult:
+def _loader(dataset, config: TrainingConfig, device: torch.device, *, training: bool):
+    workers = config.loader_workers if training else 0
+    return DataLoader(
+        dataset,
+        batch_size=config.batch_size,
+        shuffle=training,
+        num_workers=workers,
+        persistent_workers=workers > 0,
+        prefetch_factor=config.prefetch_factor if workers else None,
+        pin_memory=device.type == "cuda",
+        multiprocessing_context="spawn" if workers else None,
+    )
+
+
+@torch.inference_mode()
+def _evaluate(model, loader, device, criterion):
+    model.eval()
+    total = torch.zeros((), device=device)
+    # Reserve one CPU buffer. Never retain all evaluation outputs on the accelerator.
+    logits = torch.empty_like(loader.dataset.labels)
+    offset = 0
+    for images, targets, masks in loader:
+        output = model(images.to(device, non_blocking=True))
+        total += criterion(
+            output,
+            targets.to(device, non_blocking=True),
+            masks.to(device, non_blocking=True),
+        )
+        logits[offset : offset + len(output)].copy_(output)
+        offset += len(output)
+    loss = total.item() / len(loader)
+    if offset != len(logits) or not math.isfinite(loss):
+        raise ValueError("Incomplete or non-finite evaluation")
+    return loss, logits, loader.dataset.labels, loader.dataset.masks
+
+
+def train_gastronet_multilabel(
+    config: TrainingConfig, *, run_id: str | None = None
+) -> TrainResult:
+    device = (
+        torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if config.device == "auto"
+        else torch.device(config.device)
+    )
+    if config.bf16 and (device.type != "cuda" or not torch.cuda.is_bf16_supported()):
+        raise ValueError("BF16 requires a supported CUDA device")
+    torch.manual_seed(config.random_seed)
+    random.seed(config.random_seed)
+    np.random.seed(config.random_seed % 2**32)
     data = build_dataset_for_training(config=config)
     # image_paths: List[str] = data["image_paths"]
 
@@ -586,80 +635,95 @@ def train_gastronet_multilabel(config: TrainingConfig) -> TrainResult:
         labelset=labelset_any,
     )
 
-    annotation_positive_count = int(data.get("annotation_positive_count", 0))
-    annotation_negative_count = int(data.get("annotation_negative_count", 0))
-    allocation_diagnostics = cast(
-        Dict[str, Any], data.get("allocation_diagnostics", {})
-    )
+    if not train_indices:
+        raise ValueError("No training samples")
+    if run_id is not None:
+        event(
+            "training.data",
+            run=run_id,
+            train=len(train_indices),
+            validation=len(val_indices),
+            test=len(test_indices),
+            labels=len(labels_any),
+            workers=config.loader_workers,
+            batch_size=config.batch_size,
+            bf16=config.bf16,
+        )
+    else:
+        annotation_positive_count = int(data.get("annotation_positive_count", 0))
+        annotation_negative_count = int(data.get("annotation_negative_count", 0))
+        allocation_diagnostics = cast(
+            Dict[str, Any], data.get("allocation_diagnostics", {})
+        )
 
-    _print_annotation_summary(
-        pos_count=annotation_positive_count,
-        neg_count=annotation_negative_count,
-    )
+        _print_annotation_summary(
+            pos_count=annotation_positive_count,
+            neg_count=annotation_negative_count,
+        )
 
-    subsection("LABEL SPACE (AFTER FILTERING)")
-    print(f"  Total labels kept: {len(labels_any)}\n")
+        subsection("LABEL SPACE (AFTER FILTERING)")
+        print(f"  Total labels kept: {len(labels_any)}\n")
 
-    table_header("New idx", "Label ID", "Label name")
+        table_header("New idx", "Label ID", "Label name")
 
-    for new_idx, lbl in enumerate(labels_any):
-        lbl_id = _get(lbl, "id", None)
-        name = _label_name(lbl)
-        print(f"{new_idx:<10} {str(lbl_id):<10} {name}")
+        for new_idx, lbl in enumerate(labels_any):
+            lbl_id = _get(lbl, "id", None)
+            name = _label_name(lbl)
+            print(f"{new_idx:<10} {str(lbl_id):<10} {name}")
 
-    subsection("DATASET SUMMARY")
-    kv("Dataset UUID", config.dataset_uuid)
-    kv("Samples (frames)", len(image_paths))
-    kv("Labels (filtered)", len(labels_any))
+        subsection("DATASET SUMMARY")
+        kv("Dataset UUID", config.dataset_uuid)
+        kv("Samples (frames)", len(image_paths))
+        kv("Labels (filtered)", len(labels_any))
 
-    _print_dataset_source_summary(
-        dataset_ids_per_frame=dataset_ids_per_frame,
-        video_ids=video_ids,
-        frame_ids=frame_ids,
-        annotators_per_frame=annotators_per_frame,
-    )
+        _print_dataset_source_summary(
+            dataset_ids_per_frame=dataset_ids_per_frame,
+            video_ids=video_ids,
+            frame_ids=frame_ids,
+            annotators_per_frame=annotators_per_frame,
+        )
 
-    _print_dataset_video_label_support(
-        dataset_ids_per_frame=dataset_ids_per_frame,
-        video_ids=video_ids,
-        label_vectors=label_vectors,
-        label_masks=label_masks,
-        labels_any=labels_any,
-    )
+        _print_dataset_video_label_support(
+            dataset_ids_per_frame=dataset_ids_per_frame,
+            video_ids=video_ids,
+            label_vectors=label_vectors,
+            label_masks=label_masks,
+            labels_any=labels_any,
+        )
 
-    subsection("BUCKET SPLIT POLICY")
+        subsection("BUCKET SPLIT POLICY")
 
-    bucket_policy = cast(Dict[str, Any], data.get("bucket_policy", {}))
-    bucket_sizes = cast(Dict[str, int], data.get("bucket_sizes", {}))
-    role_sizes = cast(Dict[str, int], data.get("role_sizes", {}))
+        bucket_policy = cast(Dict[str, Any], data.get("bucket_policy", {}))
+        bucket_sizes = cast(Dict[str, int], data.get("bucket_sizes", {}))
+        role_sizes = cast(Dict[str, int], data.get("role_sizes", {}))
 
-    kv("Num buckets", bucket_policy.get("num_buckets", "N/A"))
-    kv("Validation buckets", bucket_policy.get("validation_buckets", []))
-    kv("Test buckets", bucket_policy.get("test_buckets", []))
-    kv("Train buckets", bucket_policy.get("train_buckets", []))
+        kv("Num buckets", bucket_policy.get("num_buckets", "N/A"))
+        kv("Validation buckets", bucket_policy.get("validation_buckets", []))
+        kv("Test buckets", bucket_policy.get("test_buckets", []))
+        kv("Train buckets", bucket_policy.get("train_buckets", []))
 
-    if bucket_sizes:
-        print()
-        table_header("Bucket", "Frames")
-        for bucket_id in sorted(bucket_sizes.keys(), key=lambda x: int(x)):
-            print(f"{bucket_id:<12} {bucket_sizes[bucket_id]:<12d}")
+        if bucket_sizes:
+            print()
+            table_header("Bucket", "Frames")
+            for bucket_id in sorted(bucket_sizes.keys(), key=lambda x: int(x)):
+                print(f"{bucket_id:<12} {bucket_sizes[bucket_id]:<12d}")
 
-    if role_sizes:
-        print()
-        table_header("Split", "Frames")
-        for split_name in ("train", "val", "test"):
-            if split_name in role_sizes:
-                print(f"{split_name:<12} {role_sizes[split_name]:<12d}")
+        if role_sizes:
+            print()
+            table_header("Split", "Frames")
+            for split_name in ("train", "val", "test"):
+                if split_name in role_sizes:
+                    print(f"{split_name:<12} {role_sizes[split_name]:<12d}")
 
-    _print_allocation_diagnostics(
-        diagnostics=allocation_diagnostics,
-        labels_any=labels_any,
-    )
-    _print_split_summary(
-        train_indices=train_indices,
-        val_indices=val_indices,
-        test_indices=test_indices,
-    )
+        _print_allocation_diagnostics(
+            diagnostics=allocation_diagnostics,
+            labels_any=labels_any,
+        )
+        _print_split_summary(
+            train_indices=train_indices,
+            val_indices=val_indices,
+            test_indices=test_indices,
+        )
 
     # ---------------------------------------------------------
     # BUILD BUCKET SNAPSHOT MAP
@@ -670,7 +734,7 @@ def train_gastronet_multilabel(config: TrainingConfig) -> TrainResult:
     bucket_map = cast(Dict[str, int], data.get("bucket_map", {}))
     bucket_ids_per_sample = cast(List[int], data.get("bucket_ids_per_sample", []))
 
-    if not bucket_map or not bucket_ids_per_sample:
+    if config.save_bucket_snapshot and (not bucket_map or not bucket_ids_per_sample):
         bucket_map = {}
         num_buckets = config.bucket_policy.num_buckets
 
@@ -760,27 +824,6 @@ def train_gastronet_multilabel(config: TrainingConfig) -> TrainResult:
 
         label_vectors = cleaned_vectors
         label_masks = cleaned_masks
-        """cleaned_vectors: List[List[Optional[int]]] = []
-        cleaned_masks: List[List[int]] = []
-        for vec, mask in zip(label_vectors, label_masks):
-            v2: List[Optional[int]] = []
-            m2: List[int] = []
-            for x, ms in zip(vec, mask):
-                if x is None:
-                    v2.append(0)
-                    m2.append(0)
-                else:
-                    v2.append(int(x))
-                    m2.append(int(ms))
-            cleaned_vectors.append(v2)
-            cleaned_masks.append(m2)
-        label_vectors = cleaned_vectors
-        label_masks = cleaned_masks"""
-
-    ##
-    # ---------------------------------------------------------
-    # DATA VALIDATION REPORT (industry + research friendly)
-    # ---------------------------------------------------------
 
     reports_dir = Path(config.runs_dir) / f"dataset_{config.dataset_uuid}_reports"
     json_path, label_csv, exam_csv = write_data_validation_report(
@@ -796,99 +839,40 @@ def train_gastronet_multilabel(config: TrainingConfig) -> TrainResult:
         test_indices=test_indices,
     )
 
-    # Load JSON back for console printing
-    report = json.loads(json_path.read_text(encoding="utf-8"))
-    print_data_validation_report_to_console(report)
+    if run_id is None:
+        print_data_validation_report_to_console(
+            json.loads(json_path.read_text(encoding="utf-8"))
+        )
+        subsection("DATA VALIDATION REPORTS")
+        kv("JSON report", json_path)
+        kv("Label CSV", label_csv)
+        kv("Exam CSV", exam_csv)
 
-    subsection("DATA VALIDATION REPORTS")
-    kv("JSON report", json_path)
-    kv("Label CSV", label_csv)
-    kv("Exam CSV", exam_csv)
-
-    ##
-
-    # Split
-    """train_indices, val_indices, test_indices = groupwise_split_indices_by_examination(
-        frame_ids=frame_ids,
-        old_examination_ids=old_exam_ids,
-        val_split=config.val_split,
-        test_split=config.test_split,
-        seed=config.random_seed,
-    )
-    train_indices = cast(List[int], data["train_indices"])
-    val_indices = cast(List[int], data["val_indices"])
-    test_indices = cast(List[int], data["test_indices"])"""
-
-    # Build specs (Pylance OK because MultiLabelDatasetSpec.image_paths is Sequence[Path])
-    full_spec = MultiLabelDatasetSpec(
-        image_paths=image_paths,
-        label_vectors=label_vectors,
-        label_masks=label_masks,
-        image_size=224,
-    )
-    full_ds = EndoMultiLabelDataset(full_spec)
-
-    def _subset_spec(
-        spec: MultiLabelDatasetSpec, indices: List[int]
-    ) -> MultiLabelDatasetSpec:
-        ip = [str(spec.image_paths[i]) for i in indices]
-        lv = [spec.label_vectors[i] for i in indices]
-        lm = [spec.label_masks[i] for i in indices]
-        return MultiLabelDatasetSpec(
-            image_paths=ip,
-            label_vectors=lv,
-            label_masks=lm,
-            image_size=spec.image_size,
+    def subset(indices, paths=image_paths, vectors=label_vectors, masks=label_masks):
+        return EndoMultiLabelDataset(
+            MultiLabelDatasetSpec(
+                image_paths=[paths[i] for i in indices],
+                label_vectors=[vectors[i] for i in indices],
+                label_masks=[masks[i] for i in indices],
+            )
         )
 
-    # train_ds = EndoMultiLabelDataset(_subset_spec(full_spec, train_indices))
-    # val_ds = EndoMultiLabelDataset(_subset_spec(full_spec, val_indices))
-    # test_ds = EndoMultiLabelDataset(_subset_spec(full_spec, test_indices))
-
-    train_ds = EndoMultiLabelDataset(_subset_spec(full_spec, train_indices))
-
-    val_ds = None
-    if len(val_indices) > 0:
-        val_ds = EndoMultiLabelDataset(_subset_spec(full_spec, val_indices))
-
-    test_ds = None
-    if len(test_indices) > 0:
-        test_ds = EndoMultiLabelDataset(_subset_spec(full_spec, test_indices))
-
-    train_loader = DataLoader(
-        train_ds,
-        batch_size=config.batch_size,
-        shuffle=True,
-        num_workers=4,
-        pin_memory=True,
+    train_ds = subset(train_indices)
+    train_loader = _loader(train_ds, config, device, training=True)
+    val_loader = (
+        _loader(subset(val_indices), config, device, training=False)
+        if val_indices
+        else None
     )
-    # val_loader = DataLoader(val_ds, batch_size=config.batch_size, shuffle=False, num_workers=4, pin_memory=True)
-    # test_loader = DataLoader(test_ds, batch_size=config.batch_size, shuffle=False, num_workers=4, pin_memory=True)
-    val_loader = None
-    if val_ds is not None:
-        val_loader = DataLoader(
-            val_ds,
-            batch_size=config.batch_size,
-            shuffle=False,
-            num_workers=4,
-            pin_memory=True,
-        )
-
-    test_loader = None
-    if test_ds is not None:
-        test_loader = DataLoader(
-            test_ds,
-            batch_size=config.batch_size,
-            shuffle=False,
-            num_workers=4,
-            pin_memory=True,
-        )
-
-    # Device
-    if config.device == "auto":
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    else:
-        device = torch.device(config.device)
+    test_loader = (
+        _loader(subset(test_indices), config, device, training=False)
+        if test_indices
+        else None
+    )
+    split_meta = {
+        key: data.get(key) for key in ("bucket_policy", "bucket_sizes", "role_sizes")
+    }
+    del subset, data, label_vectors, label_masks, image_paths, image_paths_str
 
     # Model
     model = create_multilabel_model(
@@ -900,7 +884,10 @@ def train_gastronet_multilabel(config: TrainingConfig) -> TrainResult:
     model.to(device)
 
     # Class weights
-    class_weights = compute_class_weights(full_ds.labels, full_ds.masks).to(device)
+    class_weights = compute_class_weights(train_ds.labels, train_ds.masks).to(device)
+    criterion = TrainingFocalLoss(
+        class_weights, alpha=config.alpha_focal, gamma=config.gamma_focal
+    )
     subsection("CLASS WEIGHTS")
     kv("First 8 weights", _tensor_row_as_floats(class_weights, max_items=8))
 
@@ -936,7 +923,8 @@ def train_gastronet_multilabel(config: TrainingConfig) -> TrainResult:
     # ------------------------------------------------------------------
     # Best model tracking (based on validation F1)
     # ------------------------------------------------------------------
-    best_val_f1 = float("-inf")
+    best_score = None
+    best_metric = None
     best_epoch = None
     best_state_dict = None
 
@@ -951,126 +939,51 @@ def train_gastronet_multilabel(config: TrainingConfig) -> TrainResult:
 
         # Train
         model.train()
-        train_loss_sum = 0.0
-        train_batches = 0
-
-        for imgs, y, m in train_loader:
+        started = perf_counter()
+        total = torch.zeros((), device=device)
+        seen = 0
+        for step, (imgs, y, m) in enumerate(train_loader, 1):
             imgs = imgs.to(device, non_blocking=True)
             y = y.to(device, non_blocking=True)
             m = m.to(device, non_blocking=True)
-
-            optimizer.zero_grad()
-            logits = model(imgs)
-            loss = focal_loss_with_mask(
-                logits=logits,
-                targets=y,
-                masks=m,
-                class_weights=class_weights,
-                alpha=config.alpha_focal,
-                gamma=config.gamma_focal,
-            )
+            optimizer.zero_grad(set_to_none=True)
+            with torch.autocast(device.type, dtype=torch.bfloat16, enabled=config.bf16):
+                logits = model(imgs)
+            loss = criterion(logits, y, m)
             loss.backward()
             optimizer.step()
-
-            train_loss_sum += float(loss.item())
-            train_batches += 1
-
-        train_loss = train_loss_sum / max(train_batches, 1)
-        history["train_loss"].append(train_loss)
-
-        # Val
-        """if val_loader is None:
-
-            model.eval()
-            val_loss_sum = 0.0
-            val_batches = 0
-            val_logits: List[torch.Tensor] = []
-            val_targets: List[torch.Tensor] = []
-            val_masks: List[torch.Tensor] = []
-
-            with torch.no_grad():
-                for imgs, y, m in val_loader:
-                    imgs = imgs.to(device, non_blocking=True)
-                    y = y.to(device, non_blocking=True)
-                    m = m.to(device, non_blocking=True)
-
-                    logits = model(imgs)
-                    loss = focal_loss_with_mask(
-                        logits=logits,
-                        targets=y,
-                        masks=m,
-                        class_weights=class_weights,
-                        alpha=config.alpha_focal,
-                        gamma=config.gamma_focal,
+            total += loss.detach()
+            seen += len(imgs)
+            if step == len(train_loader) or step % config.log_interval == 0:
+                train_loss = total.item() / step
+                if not math.isfinite(train_loss):
+                    raise ValueError("Non-finite training loss")
+                if run_id is not None:
+                    elapsed = perf_counter() - started
+                    event(
+                        "training.progress",
+                        run=run_id,
+                        epoch=epoch,
+                        epochs=config.num_epochs,
+                        step=step,
+                        steps=len(train_loader),
+                        samples=seen,
+                        samples_per_second=round(seen / elapsed, 2),
+                        loss=train_loss,
+                        peak_gpu_bytes=torch.cuda.max_memory_allocated(device)
+                        if device.type == "cuda"
+                        else None,
                     )
-                    val_loss_sum += float(loss.item())
-                    val_batches += 1
-                    val_logits.append(logits)
-                    val_targets.append(y)
-                    val_masks.append(m)
-
-        val_loss = val_loss_sum / max(val_batches, 1)
-        history["val_loss"].append(val_loss)
-
-        all_val_logits = torch.cat(val_logits, dim=0)
-        all_val_targets = torch.cat(val_targets, dim=0)
-        all_val_masks = torch.cat(val_masks, dim=0)
-
-        val_metrics: MetricsResult = compute_metrics(
-            logits=all_val_logits, targets=all_val_targets, masks=all_val_masks, threshold=0.5
-        )"""
-
-        # -------------------------
-        # Validation
-        # -------------------------
+        history["train_loss"].append(train_loss)
         val_metrics = None
         val_pos_metrics = None
         val_pos_per_label_metrics = None
 
         if val_loader is not None:
-            model.eval()
-            val_loss_sum = 0.0
-            val_batches = 0
-            val_logits: List[torch.Tensor] = []
-            val_targets: List[torch.Tensor] = []
-            val_masks: List[torch.Tensor] = []
-
-            with torch.no_grad():
-                for imgs, y, m in val_loader:
-                    imgs = imgs.to(device, non_blocking=True)
-                    y = y.to(device, non_blocking=True)
-                    m = m.to(device, non_blocking=True)
-
-                    logits = model(imgs)
-                    loss = focal_loss_with_mask(
-                        logits=logits,
-                        targets=y,
-                        masks=m,
-                        class_weights=class_weights,
-                        alpha=config.alpha_focal,
-                        gamma=config.gamma_focal,
-                    )
-
-                    val_loss_sum += float(loss.item())
-                    val_batches += 1
-                    val_logits.append(logits)
-                    val_targets.append(y)
-                    val_masks.append(m)
-
-            val_loss = val_loss_sum / max(val_batches, 1)
+            val_loss, all_val_logits, all_val_targets, all_val_masks = _evaluate(
+                model, val_loader, device, criterion
+            )
             history["val_loss"].append(val_loss)
-
-            all_val_logits = torch.cat(val_logits, dim=0)
-            all_val_targets = torch.cat(val_targets, dim=0)
-            all_val_masks = torch.cat(val_masks, dim=0)
-
-            """val_metrics = compute_metrics(
-                logits=all_val_logits,
-                targets=all_val_targets,
-                masks=all_val_masks,
-                threshold=0.5,
-            )"""
-            #
             if (not config.treat_unlabeled_as_negative) and (
                 not _has_any_known_negative(all_val_targets, all_val_masks)
             ):
@@ -1108,6 +1021,16 @@ def train_gastronet_multilabel(config: TrainingConfig) -> TrainResult:
         else:
             history["val_loss"].append(None)
 
+        if run_id is not None:
+            event(
+                "training.epoch",
+                run=run_id,
+                epoch=epoch,
+                train_loss=train_loss,
+                val_loss=history["val_loss"][-1],
+                val_f1=val_metrics["f1"] if val_metrics else None,
+                lr=optimizer.param_groups[0]["lr"],
+            )
         subsection(f"EPOCH {epoch}/{config.num_epochs}")
         if val_metrics is not None:
             print(
@@ -1172,54 +1095,30 @@ def train_gastronet_multilabel(config: TrainingConfig) -> TrainResult:
 
         #
 
-        # -------------------------
-        # Track best validation F1
-        # -------------------------
-        # -------------------------
-        # Track best model
-        # - true mode: maximize val F1
-        # - false + positives-only: minimize val loss
-        # -------------------------
-        if val_metrics is not None:
-            current_f1 = float(val_metrics["f1"])
-            if current_f1 > best_val_f1:
-                best_val_f1 = current_f1
+        # Open-world validation can have explicit negatives. Choose the metric
+        # from the measured data, independently of the unknown-label policy.
+        if val_loader is not None:
+            metric = "val_f1" if val_metrics is not None else "val_loss"
+            score = float(val_metrics["f1"]) if val_metrics is not None else val_loss
+            if best_epoch is None or (
+                score > best_score if val_metrics is not None else score < best_score
+            ):
+                best_score = score
                 best_epoch = epoch
+                best_metric = metric
                 best_state_dict = {
-                    k: v.detach().cpu().clone() for k, v in model.state_dict().items()
+                    k: v.detach().to("cpu", copy=True)
+                    for k, v in model.state_dict().items()
                 }
-        elif (not config.treat_unlabeled_as_negative) and (val_pos_metrics is not None):
-            # Use val_loss for selection when F1 is meaningless
-            if best_epoch is None or float(val_loss) < best_val_f1:
-                best_val_f1 = float(val_loss)  # reusing variable to store best loss
-                best_epoch = epoch
-                best_state_dict = {
-                    k: v.detach().cpu().clone() for k, v in model.state_dict().items()
-                }
-                #
 
-        #
-
-        #
-
-    # ------------------------------------------------------------------
-    # Restore best model (if validation was used)
-    # ------------------------------------------------------------------
     if best_state_dict is not None:
         model.load_state_dict(best_state_dict)
-        #
-        if config.treat_unlabeled_as_negative:
-            print(
-                f"\n[MODEL SELECTION] Best validation F1 = {best_val_f1:.4f} "
-                f"at epoch {best_epoch}. Restored best model."
-            )
-        else:
-            print(
-                f"\n[MODEL SELECTION] Positives-only eval: selected epoch {best_epoch} "
-                f"with best val_loss={best_val_f1:.6f}. Restored best model."
-            )
+        del best_state_dict
+        print(
+            f"[MODEL SELECTION] Restored epoch {best_epoch} ({best_metric}={best_score:.6f})"
+        )
     else:
-        print("\n[MODEL SELECTION] No validation split. Using last epoch model.")
+        print("[MODEL SELECTION] No validation split. Using last epoch model.")
 
     # -------------------------
     # Test
@@ -1230,43 +1129,10 @@ def train_gastronet_multilabel(config: TrainingConfig) -> TrainResult:
     test_pos_metrics = None
 
     if test_loader is not None:
-        model.eval()
-        test_loss_sum = 0.0
-        test_batches = 0
-        test_logits: List[torch.Tensor] = []
-        test_targets: List[torch.Tensor] = []
-        test_masks: List[torch.Tensor] = []
-
-        with torch.no_grad():
-            for imgs, y, m in test_loader:
-                imgs = imgs.to(device, non_blocking=True)
-                y = y.to(device, non_blocking=True)
-                m = m.to(device, non_blocking=True)
-
-                logits = model(imgs)
-                loss = focal_loss_with_mask(
-                    logits=logits,
-                    targets=y,
-                    masks=m,
-                    class_weights=class_weights,
-                    alpha=config.alpha_focal,
-                    gamma=config.gamma_focal,
-                )
-
-                test_loss_sum += float(loss.item())
-                test_batches += 1
-                test_logits.append(logits)
-                test_targets.append(y)
-                test_masks.append(m)
-
-        test_loss = test_loss_sum / max(test_batches, 1)
+        test_loss, all_test_logits, all_test_targets, all_test_masks = _evaluate(
+            model, test_loader, device, criterion
+        )
         history["test_loss"] = test_loss
-        all_test_logits = torch.cat(test_logits, dim=0)
-        all_test_targets = torch.cat(test_targets, dim=0)
-        all_test_masks = torch.cat(test_masks, dim=0)
-
-        #
-        #
         if (not config.treat_unlabeled_as_negative) and (
             not _has_any_known_negative(all_test_targets, all_test_masks)
         ):
@@ -1363,28 +1229,20 @@ def train_gastronet_multilabel(config: TrainingConfig) -> TrainResult:
 
     # Save
     runs_dir = Path(config.runs_dir)
-    runs_dir.mkdir(parents=True, exist_ok=True)
 
     run_name = f"dataset_{config.dataset_uuid}_{config.backbone_name}_v{config.labelset_version_to_train}_multilabel"
     model_path = runs_dir / f"{run_name}.pth"
     meta_path = runs_dir / f"{run_name}_meta.json"
 
-    torch.save(model.state_dict(), model_path)
+    with io.BytesIO() as buffer:
+        torch.save(model.state_dict(), buffer)
+        atomic_write_file(
+            destination=model_path, content=[buffer.getvalue()], file_mode=0o600
+        )
 
-    if best_epoch is not None:
-        if config.treat_unlabeled_as_negative:
-            print(
-                f"[SAVE] Saved BEST model from epoch {best_epoch} "
-                f"(val_f1={best_val_f1:.4f})"
-            )
-        else:
-            print(
-                f"[SAVE] Saved BEST model from epoch {best_epoch} "
-                f"(best_val_loss={best_val_f1:.6f})"
-            )
-    else:
-        print("[SAVE] Saved last epoch model (no validation available)")
-
+    selected_epoch = best_epoch or config.num_epochs
+    print(f"[SAVE] Saved model from epoch {selected_epoch}")
+    selection = {"epoch": selected_epoch, "metric": best_metric, "score": best_score}
     meta: Dict[str, Any] = {
         "config": config.to_ddict(),
         "labelset": labelset_any,
@@ -1392,14 +1250,20 @@ def train_gastronet_multilabel(config: TrainingConfig) -> TrainResult:
         "used_label_indices_original": kept_indices,
         "history": history,
         "test_metrics_final": test_metrics,
-        "bucket_policy": data.get("bucket_policy"),
-        "bucket_sizes": data.get("bucket_sizes"),
-        "role_sizes": data.get("role_sizes"),
+        "test_positive_metrics": test_pos_metrics,
+        "selection": selection,
+        **split_meta,
+        "run_id": run_id,
     }
 
-    with meta_path.open("w", encoding="utf-8") as f:
-        json.dump(meta, f, indent=2)
+    atomic_write_file(
+        destination=meta_path,
+        content=[json.dumps(meta, indent=2, allow_nan=False).encode()],
+        file_mode=0o600,
+    )
 
+    if run_id is not None:
+        event("training.saved", run=run_id, **selection, test_loss=history["test_loss"])
     return {
         "model_path": str(model_path),
         "meta_path": str(meta_path),

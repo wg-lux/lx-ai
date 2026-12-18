@@ -700,6 +700,11 @@ def assign_buckets_with_persistent_video_registry(
             assigned_bucket_by_video[v.video_key] = int(existing)
             old_videos.append(v)
 
+    if config.frozen_registry and new_videos:
+        raise ValueError("Frozen bucket registry is missing training videos")
+    if any(not 0 <= bucket < num_buckets for bucket in assigned_bucket_by_video.values()):
+        raise ValueError("Invalid bucket in video registry")
+
     diagnostics["existing_videos"] = [
         {
             "video_id": v.video_id,
@@ -829,7 +834,8 @@ def assign_buckets_with_persistent_video_registry(
         registry.set(v.video_key, best_bucket)
         _add_video_to_bucket_stats(bucket_stats[best_bucket], v)
 
-    registry.save()
+    if not config.frozen_registry:
+        registry.save()
 
     diagnostics["final_assignments"] = [
         {

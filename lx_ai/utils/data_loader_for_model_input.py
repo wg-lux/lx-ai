@@ -416,7 +416,11 @@ def build_dataset_for_training(
             dataset_id=config.dataset_id
         )"""
         for ds_id in config.dataset_ids:
-            anns = repository.get_annotations(ds_id)
+            anns = repository.get_annotations(ds_id, reviewed_only=config.reviewed_only)
+            if config.reviewed_only and not anns:
+                raise ValueError(
+                    "No approved human frame annotations for a requested dataset"
+                )
 
             temporal_sampling = getattr(config, "temporal_sampling", None)
 
@@ -470,6 +474,14 @@ def build_dataset_for_training(
             treat_unlabeled_as_negative=config.treat_unlabeled_as_negative,
         )
 
+        if config.reviewed_only:
+            frame_root = Path(config.training_root) / "frames"
+            if any(
+                not Path(path).is_relative_to(frame_root) for path in ds["image_paths"]
+            ):
+                raise ValueError(
+                    "Reviewed frames must belong to the approved input mount"
+                )
         # NEW: compute immutable split indices once, here (dataset building stage)
         label_names = [
             str(lbl.get("name", "<unnamed>"))

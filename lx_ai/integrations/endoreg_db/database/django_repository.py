@@ -13,7 +13,7 @@ from typing import Any
 from django.db import DatabaseError
 
 from lx_ai.integrations.endoreg_db.database.mappers import (
-    annotations_to_dto,
+    annotation_to_dto,
     labelset_to_dto,
 )
 from lx_ai.integrations.endoreg_db.dto import (
@@ -48,6 +48,8 @@ class DjangoORMRepository:
     def get_annotations(
         self,
         dataset_id: int,
+        *,
+        reviewed_only: bool = False,
     ) -> list[AnnotationDTO]:
         """Retrieve frame annotations belonging to an AI dataset."""
 
@@ -61,20 +63,34 @@ class DjangoORMRepository:
             if dataset is None:
                 return []
 
-            queryset = (
-                dataset.get_image_annotations_queryset()
-                .filter(
-                    frame__isnull=False,
-                    frame__video__isnull=False,
-                    label__isnull=False,
+            if reviewed_only:
+                from endoreg_db.services.datasets.training_manifests import (
+                    approved_video_filter,
                 )
-                .select_related(
-                    "frame",
-                    "frame__video",
-                    "label",
+                from endoreg_db.services.datasets.training_selection import (
+                    training_annotation_querysets,
                 )
-            )
-            rows: list[dict[str, Any]] = []
+
+                if (
+                    dataset.dataset_type != AIDataSet.DATASET_TYPE_IMAGE
+                    or dataset.ai_model_type != AIDataSet.AI_MODEL_TYPE_IMAGE_MULTILABEL
+                ):
+                    raise EndoRegDBDataError("Expected an image multilabel dataset")
+                frames, _ = training_annotation_querysets(
+                    dataset, source_scope="frame_only"
+                )
+                queryset = frames.filter(
+                    approved_video_filter("frame__video__"),
+                    value__isnull=False,
+                    model_meta_id__isnull=True,
+                    annotator__isnull=False,
+                ).exclude(annotator="")
+            else:
+                queryset = dataset.get_image_annotations_queryset().filter(
+                    frame__isnull=False, frame__video__isnull=False, label__isnull=False
+                )
+            queryset = queryset.select_related("frame", "frame__video", "label")
+            rows: list[AnnotationDTO] = []
 
             for annotation in queryset.iterator(chunk_size=2000):
                 frame = annotation.frame
@@ -88,50 +104,52 @@ class DjangoORMRepository:
                 )
 
                 rows.append(
-                    {
-                        "dataset_id": dataset.pk,
-                        "annotation_id": annotation.pk,
-                        "annotation": {
-                            "id": annotation.pk,
-                        },
-                        "frame": {
-                            "id": frame.pk,
-                            "relative_path": frame.relative_path,
-                            "frame_number": frame.frame_number,
-                            "timestamp": frame.timestamp,
-                            # Preserve the original SQL output.
-                            "file_path": video.frame_dir,
-                            "frame_dir": video.frame_dir,
-                            # This field is not present in every
-                            # EndoRegDB model version.
-                            "old_examination_id": getattr(
-                                frame,
-                                "old_examination_id",
-                                None,
-                            ),
-                            "video_id": video.pk,
-                            "video_uuid": (
-                                str(video.uuid)
-                                if getattr(video, "uuid", None) is not None
-                                else None
-                            ),
-                            "processed_file": getattr(
-                                processed_file,
-                                "name",
-                                None,
-                            ),
-                            "video_fps": video.fps,
-                        },
-                        "label": {
-                            "id": label.pk,
-                            "name": label.name,
-                        },
-                        "value": annotation.value,
-                        "annotator": annotation.annotator,
-                    }
+                    annotation_to_dto(
+                        {
+                            "dataset_id": dataset.pk,
+                            "annotation_id": annotation.pk,
+                            "annotation": {
+                                "id": annotation.pk,
+                            },
+                            "frame": {
+                                "id": frame.pk,
+                                "relative_path": frame.relative_path,
+                                "frame_number": frame.frame_number,
+                                "timestamp": frame.timestamp,
+                                # Preserve the original SQL output.
+                                "file_path": video.frame_dir,
+                                "frame_dir": video.frame_dir,
+                                # This field is not present in every
+                                # EndoRegDB model version.
+                                "old_examination_id": getattr(
+                                    frame,
+                                    "old_examination_id",
+                                    None,
+                                ),
+                                "video_id": video.pk,
+                                "video_uuid": (
+                                    str(video.uuid)
+                                    if getattr(video, "uuid", None) is not None
+                                    else None
+                                ),
+                                "processed_file": getattr(
+                                    processed_file,
+                                    "name",
+                                    None,
+                                ),
+                                "video_fps": video.fps,
+                            },
+                            "label": {
+                                "id": label.pk,
+                                "name": label.name,
+                            },
+                            "value": annotation.value,
+                            "annotator": annotation.annotator,
+                        }
+                    )
                 )
 
-            return annotations_to_dto(rows)
+            return rows
 
         except DatabaseError as exc:
             raise EndoRegDBConnectionError(
