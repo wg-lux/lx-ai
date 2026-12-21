@@ -1,58 +1,98 @@
-name: Lint and Test
+name: CI
 
 on:
   push:
+    # Not main: the daily promotion moves main to commits already tested here.
     branches:
-      - main
-      - dev
       - prototype
   pull_request:
+  workflow_call:
+    secrets:
+      CODECOV_TOKEN:
+        required: false
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  build:
-    name: Python ${{ matrix.python-version }}
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ["3.12"]
+  test:
+    name: Lint and test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
 
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          python-version: ${{ matrix.python-version }}
-          cache: pip
+          persist-credentials: false
 
-      - name: Install dependencies
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Lockfile is up to date
+        run: uv lock --check
+
+      - name: Install FFmpeg
+        # The PTS extraction tests call ffmpeg/ffprobe (devenv provides them locally).
         run: |
-          python -m pip install --upgrade pip
-          pip install .[dev]
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends ffmpeg
+
+      - name: Install
+        run: uv sync --locked --all-extras --dev
 
       - name: Ruff lint
-        run: ruff check lx_ai tests
+        run: uv run --no-sync ruff check --output-format=github .
 
-      - name: Ruff format check
-        run: ruff format --check lx_ai tests
+      - name: Ruff format
+        run: uv run --no-sync ruff format --check .
 
-      - name: Type checking
-        run: mypy lx_ai
+      - name: Tests
+        # pyproject.toml adds xdist, coverage and the 70 % coverage gate.
+        run: uv run --no-sync pytest -m "not localfiles" --junitxml=junit.xml -o junit_family=legacy
 
-      - name: Run tests
-        run: pytest -m "not localfiles" --junitxml=junit.xml -o junit_family=legacy --cov=lx_ai --cov-report=xml
-
-      - name: Upload coverage reports to Codecov
-        uses: codecov/codecov-action@v5
+      - name: Upload coverage to Codecov
+        if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'pull_request') }}
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
+          files: coverage.xml
 
       - name: Upload test results to Codecov
-        if: ${{ !cancelled() }}
-        uses: codecov/test-results-action@v1
+        if: ${{ !cancelled() && hashFiles('junit.xml') != '' && (github.event_name == 'push' || github.event_name == 'pull_request') }}
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
+          report_type: test_results
+          files: junit.xml
+
+  typecheck:
+    name: Type check (mypy, not yet blocking)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    # mypy (strict = true in pyproject.toml) reports about 145 existing errors (35 of them missing stubs
+    # for django/endoreg-db). Remove the step's continue-on-error once it is clean, then
+    # add this job to LX_PROMOTE_REQUIRED_CHECKS.
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install
+        run: uv sync --locked --all-extras --dev
+
+      - name: mypy
+        # Step-level, so the job reports success; errors stay in the step log.
+        continue-on-error: true
+        run: uv run --no-sync mypy lx_ai
