@@ -86,11 +86,8 @@ Run the following inside the intended existing LX-AI environment. Nothing here u
 git branch --show-current
 git status --short
 git log -1 --oneline
-git submodule status
-git -C libs/endoreg-db log -1 --oneline
-git -C libs/lx-data-models log -1 --oneline
 grep -nE 'version =|lx-dtypes|endoreg-db|torch|torchvision' pyproject.toml
-grep -nE 'version =|lx-dtypes|torch|torchvision' libs/endoreg-db/pyproject.toml
+grep -nE -A1 '^name = "(endoreg-db|lx-dtypes|torch|torchvision)"$' uv.lock
 python - <<'PY'
 import sys
 from importlib.metadata import version, PackageNotFoundError
@@ -134,9 +131,7 @@ lx-ai/                             ← repository root; run commands here
 ├── devenv.nix, devenv.yaml         ← development shell
 ├── secretspec.toml                ← environment/secret declarations
 ├── manage.py, config/             ← source checkout Django entry point
-├── libs/
-│   ├── endoreg-db/                ← editable dependency, not owned by LX-AI
-│   └── lx-data-models/            ← local shared-contract repository if present
+├── libs/                          ← empty; endoreg-db and lx-dtypes come from PyPI (see uv.lock)
 ├── lx_ai/
 │   ├── run_training.py
 │   ├── settings/
@@ -151,7 +146,7 @@ lx-ai/                             ← repository root; run commands here
 └── LX_AI_Production_Workflow_and_Preflight.md
 ```
 
-Start from your actual checkout, not from inside `libs/endoreg-db` or `tests`:
+Start from your actual checkout, not from inside `tests`:
 
 ```bash
 cd "<LX_AI_REPOSITORY_ROOT>"

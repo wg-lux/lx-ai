@@ -15,7 +15,7 @@ from endoreg_db.services.media.export_policy import (
 )
 from endoreg_db.utils.paths import get_runtime_paths
 from endoreg_db.utils.encryption.encrypted import MAGIC
-from endoreg_db.utils.filesystem.file_operations import (
+from endoreg_db.utils.file_operations import (
     ensure_directory,
     safe_unlink_file,
 )
