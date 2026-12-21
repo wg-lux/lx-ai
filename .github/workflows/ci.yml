@@ -7,6 +7,9 @@ on:
       - prototype
   pull_request:
   workflow_call:
+    secrets:
+      CODECOV_TOKEN:
+        required: false
 
 permissions:
   contents: read
@@ -33,6 +36,12 @@ jobs:
 
       - name: Lockfile is up to date
         run: uv lock --check
+
+      - name: Install FFmpeg
+        # The PTS extraction tests call ffmpeg/ffprobe (devenv provides them locally).
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends ffmpeg
 
       - name: Install
         run: uv sync --locked --all-extras --dev
@@ -67,9 +76,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     # mypy --strict reports about 145 existing errors (35 of them missing stubs
-    # for django/endoreg-db). Remove continue-on-error once it is clean, then
+    # for django/endoreg-db). Remove the step's continue-on-error once it is clean, then
     # add this job to LX_PROMOTE_REQUIRED_CHECKS.
-    continue-on-error: true
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -85,4 +93,6 @@ jobs:
         run: uv sync --locked --all-extras --dev
 
       - name: mypy
+        # Step-level, so the job reports success and errors show as annotations.
+        continue-on-error: true
         run: uv run --no-sync mypy lx_ai
