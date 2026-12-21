@@ -75,7 +75,7 @@ jobs:
     name: Type check (mypy, not yet blocking)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    # mypy --strict reports about 145 existing errors (35 of them missing stubs
+    # mypy (strict = true in pyproject.toml) reports about 145 existing errors (35 of them missing stubs
     # for django/endoreg-db). Remove the step's continue-on-error once it is clean, then
     # add this job to LX_PROMOTE_REQUIRED_CHECKS.
 
@@ -93,6 +93,6 @@ jobs:
         run: uv sync --locked --all-extras --dev
 
       - name: mypy
-        # Step-level, so the job reports success and errors show as annotations.
+        # Step-level, so the job reports success; errors stay in the step log.
         continue-on-error: true
         run: uv run --no-sync mypy lx_ai
