@@ -1,4 +1,3 @@
-
 from django.apps import apps
 from django.db import connection
 
@@ -15,9 +14,11 @@ KEYWORDS = (
     "segment",
 )
 
+
 def short(value, limit=100):
     result = repr(value)
     return result if len(result) <= limit else result[:limit] + "..."
+
 
 print("\n" + "=" * 90)
 print("LX-AI DATABASE INSPECTION")
@@ -55,9 +56,7 @@ for model in models:
         ]
 
         if field.is_relation:
-            details.append(
-                f"related_model={field.related_model._meta.label}"
-            )
+            details.append(f"related_model={field.related_model._meta.label}")
             details.append(f"column={field.column}")
 
         if field.choices:
@@ -78,11 +77,7 @@ for model in models:
         *(field.name.lower() for field in meta.concrete_fields),
     )
 
-    if not any(
-        keyword in item
-        for item in searchable
-        for keyword in KEYWORDS
-    ):
+    if not any(keyword in item for item in searchable for keyword in KEYWORDS):
         continue
 
     manager = model._default_manager
@@ -95,8 +90,10 @@ for model in models:
 
         # Keep the sample readable and avoid loading large file/blob fields.
         selected = [
-            field for field in fields
-            if field.get_internal_type() not in (
+            field
+            for field in fields
+            if field.get_internal_type()
+            not in (
                 "BinaryField",
                 "FileField",
                 "ImageField",
@@ -106,10 +103,7 @@ for model in models:
         field_names = [field.attname for field in selected]
 
         for row in manager.all().values(*field_names)[:5]:
-            print(" ", {
-                key: short(value)
-                for key, value in row.items()
-            })
+            print(" ", {key: short(value) for key, value in row.items()})
 
     except Exception as exc:
         print("  INSPECTION ERROR:", repr(exc))

@@ -528,10 +528,11 @@ python -c "from importlib.metadata import version; print(version('lx-ai-module')
 
 ### Source-based Development
 
-Clone the repository:
+Clone the repository and work from `prototype` (see
+[BRANCHING.md](BRANCHING.md)):
 
 ```bash
-git clone --branch refactor https://github.com/wg-lux/lx-ai.git
+git clone --branch prototype https://github.com/wg-lux/lx-ai.git
 
 cd lx-ai
 ```
@@ -542,29 +543,23 @@ Enter the development environment:
 devenv shell
 ```
 
-Synchronize the configured workspace dependencies:
+Install the locked dependencies:
 
 ```bash
-uv sync
+uv sync --locked --all-extras --dev
 ```
 
-### Editable Dependencies
+### Dependencies on Other lx Packages
 
-The source-based development workflow supports the existing editable
-dependency configuration.
+`endoreg-db` and `lx-dtypes` are installed as published wheels from PyPI at
+the versions pinned in `pyproject.toml` and `uv.lock`. There are no
+submodules. To work against an unreleased `endoreg-db`, install your local
+checkout into the environment temporarily (`uv pip install -e ../endoreg-db`)
+and do not commit a changed `uv.lock` that points to it.
 
-Preserve the workspace configuration defined in:
-
-- `pyproject.toml`
-- `uv.lock`
-- `devenv.nix`
-- `secretspec.toml`
-
-Do not replace editable dependencies with unrelated published
-versions without checking compatibility.
-
-The configured Endoreg DB source must be available before
-synchronizing the workspace.
+Upgrading `endoreg-db` usually means upgrading `torch`, `torchvision` and
+`lx-dtypes` together, because `endoreg-db` pins them. Run the full test
+suite after `uv lock --upgrade-package endoreg-db`.
 
 ### Prepare Runtime Assets
 
@@ -2140,11 +2135,18 @@ and should not be included in public source distributions.
 
 ## Development and Release Practices
 
+- Branch from `prototype` and open pull requests against `prototype`;
+  the daily promotion moves tested commits to `main` ([BRANCHING.md](BRANCHING.md)).
+- CI (`.github/workflows/ci.yml`) checks the lockfile, ruff lint and format,
+  and runs the test suite with the 70 % coverage gate. mypy runs as a
+  separate, not yet blocking job.
+- Releases are `v<X.Y.Z>` tags on `main` that match the version in
+  `pyproject.toml`. The tag starts `.github/workflows/publish.yml`, which
+  runs CI again, builds, publishes to PyPI and creates the GitHub release.
+  A manual run of that workflow publishes to TestPyPI. Never upload by hand.
 - Keep application changes and test changes traceable.
 - Use focused Git commits.
-- Preserve compatible editable dependency configuration.
-- Validate the complete regression suite before publishing.
-- Inspect package contents before uploading distributions.
+- Inspect package contents before tagging a release.
 - Exclude credentials, clinical data and private runtime files.
 - Do not publish local databases or generated clinical images.
 - Distinguish source-branch changes from published package versions.
