@@ -1,8 +1,10 @@
 # lx_ai/utils/logging_utils.py
 from __future__ import annotations
 
+import json
 import os
 import sys
+import time
 
 
 def _supports_color() -> bool:
@@ -113,3 +115,11 @@ def error(text: str) -> None:
 
 def soft_line(char: str = "─", width: int = 80) -> None:
     print(_style(char * width, _BLUE))
+
+
+def event(name: str, **fields: object) -> None:
+    print(
+        json.dumps({"event": name, "time": time.time(), **fields}, allow_nan=False),
+        file=sys.stderr,
+        flush=True,
+    )

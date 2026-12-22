@@ -1,6 +1,6 @@
 [project]
 name = "lx-ai-module"
-version = "0.1.5"
+version = "0.1.6"
 authors = [
   {name = "Thomas J. Lux", email = "lux_t1@ukw.de"},
 ]
@@ -15,16 +15,13 @@ dependencies = [
   "pyyaml>=6.0.2",
   "pydantic>=2.12.5",
   "torch==2.11.0",
+  "safetensors>=0.7.0",
   "numpy>=2.3.5",
   "torchvision==0.26.0",
   "psycopg[binary]>=3.3.2",
   "endoreg-db==2.0.2",
   "lx-dtypes>=0.7.6",
   "gdown>=5.2.0",
-  "pytest-xdist>=3.8.0",
-  "pytest-cov>=7.0.0",
-  "ruff>=0.14.9",
-  "pre-commit>=4.6.0",
 ]
 
 description = "PyTorch-based training framework for endoscopic image classification with Endoreg DB integration."
@@ -42,6 +39,10 @@ maintainers = [
 readme = {file = "README.md", content-type = "text/markdown"}
 requires-python = ">=3.12,<3.13"
 
+
+[project.scripts]
+lx-ai = "lx_ai.training.container:main"
+lx-ai-text = "lx_ai.training.text:main"
 
 [project.optional-dependencies]
 dev = [
@@ -119,6 +120,7 @@ exclude = [
 allow-direct-references = true
 
 [tool.hatch.build.targets.wheel]
+core-metadata-version = "2.4"
 packages = ["lx_ai"]
 
 [build-system]
@@ -128,11 +130,13 @@ build-backend = "hatchling.build"
 [dependency-groups]
 dev = [
     "pre-commit>=4.6.0",
+    "ruff>=0.14.9",
     "pytest-cov>=7.0.0",
     "pytest-xdist>=3.8.0",
 ]
 
 [tool.hatch.build.targets.sdist]
+include = ["/lx_ai", "/cluster", "/.containerignore", "/config/*.py", "/uv.lock"]
 exclude = [
   "tests",
   "tests/**",
