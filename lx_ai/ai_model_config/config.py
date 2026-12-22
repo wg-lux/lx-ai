@@ -298,10 +298,6 @@ class TrainingConfig(AppBaseModel):
     # -------------------------------------------------------------------------
     updated_at: AwareDatetime = Field(default_factory=_now_utc)
 
-    save_bucket_snapshot: bool = Field(
-        default=False, description="If True, save bucket snapshot for this run."
-    )
-
     # -------------------------------------------------------------------------
     # Serializer: ISO string for JSON metadata
     # -------------------------------------------------------------------------
@@ -451,7 +447,13 @@ class TrainingConfig(AppBaseModel):
         return self
 
     @model_validator(mode="after")
-    def _validate_labelset(self):
+    def _validate_labelset(self) -> "TrainingConfig":
         if self.data_source == "postgres" and self.labelset_id is None:
             raise ValueError("labelset_id must be provided for postgres data source")
         return self
+
+    @property
+    def resolved_training_root(self) -> Path:
+        if self.training_root is None:
+            raise ValueError("Training root has not been resolved")
+        return self.training_root

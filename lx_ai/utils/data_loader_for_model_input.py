@@ -10,6 +10,7 @@ from pydantic import ConfigDict, Field, field_validator, model_validator
 
 from lx_ai.ai_model_config.config import TrainingConfig
 
+from lx_ai.integrations.endoreg_db.dto import LabelSetDTO
 from lx_ai.integrations.endoreg_db.database import (
     get_database_repository,
 )
@@ -342,16 +343,10 @@ def build_dataset_for_training(
     *,
     config: TrainingConfig,
 ) -> ImageMultilabelDatasetDataDict:
-    """
-    Replacement for old Django build_dataset_for_training(dataset, labelset=None)
-
-    In lx-ai we don't have DB models yet:
-      - dataset/labelset are accepted for future compatibility but ignored for now
-      - data is loaded from JSONL + IMAGE_DIR
-
-    Returns dict with same keys as old system.
-    """
+    """Load legacy JSONL or PostgreSQL annotations and assign video buckets."""
     if config.data_source == "jsonl":
+        if config.jsonl_path is None:
+            raise ValueError("JSONL training requires a dataset path")
         ds_model, _ = _build_from_legacy_jsonl(
             image_dir=DEFAULT_IMAGE_DIR,
             jsonl_path=config.jsonl_path,
@@ -410,6 +405,8 @@ def build_dataset_for_training(
         return ds
 
     if config.data_source == "postgres":
+        if not config.dataset_ids or config.labelset_id is None:
+            raise ValueError("PostgreSQL training requires dataset and labelset IDs")
         all_annotations = []
         repository = get_database_repository()
         for ds_id in config.dataset_ids:
@@ -475,7 +472,7 @@ def build_dataset_for_training(
         )
 
         if config.reviewed_only:
-            frame_root = Path(config.training_root) / "frames"
+            frame_root = config.resolved_training_root / "frames"
             if any(
                 not Path(path).resolve().is_relative_to(frame_root)
                 for path in ds["image_paths"]
@@ -557,7 +554,9 @@ def build_dataset_for_training(
     raise ValueError(f"Unknown data_source={config.data_source!r}")
 
 
-def load_labelset(config, labelset_id: int, labelset_version: int):
+def load_labelset(
+    config: TrainingConfig, labelset_id: int, labelset_version: int
+) -> LabelSetDTO:
     """Backward-compatible labelset loading function."""
 
     repository = get_database_repository()
