@@ -2,7 +2,7 @@
 # lx-ai
 
 A PyTorch-based training framework for multi-label classification of
-gastroenterology endoscopic images.
+gastroenterology endoscopic images and frozen language model embeddings.
 
 Designed for research and service-based workflows, with a strong
 emphasis on data integrity, reproducibility, secure media access,
@@ -26,6 +26,55 @@ The framework provides an end-to-end pipeline covering:
 
 ---
 
+
+## Text active learning with a frozen language model
+
+Run `lx-ai-text` on a dedicated Linux CPU worker. Use `--cpus` to cap the
+available CPU budget. This command fits a fresh multilabel linear classifier
+on embeddings from the selected language model. Prepare embeddings offline
+with the approved frozen encoder and pooling recipe. The command never
+downloads models, reads report text or modifies the encoder.
+
+Mount a read-only, immutable research snapshot at `/inputs/text` and a private
+writable volume at `/outputs`. Both require encrypted storage. The operator
+must independently verify authorization, anonymization review, clinician
+label provenance and subject assignment before mounting. Treat embeddings,
+weights and record IDs as sensitive. Never supply live application storage,
+encrypted FileField blobs or identifiable metadata.
+
+The input snapshot contains two files.
+
+- `embeddings.safetensors` contains one finite float32 matrix named
+  `embeddings`, with one row per record in manifest order.
+- `round.json` follows the strict [Round contract](lx_ai/training/text.py).
+  To inspect its JSON Schema, run
+  `python -c 'from lx_ai.training.text import Round; import json; print(json.dumps(Round.model_json_schema()))'`.
+  Provide stable, nonclinical codes for `model` (including encoder revision
+  and pooling recipe), `dataset` and ordered `labels`. Supply a positive
+  `round`, the file digest in `embeddings_sha256`, `epochs`, `batch_size`,
+  `learning_rate`, `selection_budget`, `seed` and ordered `records`.
+
+Each record has an immutable revision UUID in `record` and an opaque subject
+UUID in `group`. Keep groups disjoint across splits. The `train`, `validation`
+and optional `test` splits require `source` equal to `clinician_reviewed`
+and ordered `targets` containing 0, 1 or null for unknown. Each label needs
+both positive and negative training evidence. Use `source` equal to
+`unlabeled` and null `targets` in the optional `pool`.
+
+The lowest validation loss selects the epoch. Loss is binary cross entropy
+over known judgments. Scores use a 0.5 probability threshold. Freeze the
+test set across rounds and reserve it for final evaluation. The holdout
+digest covers the dataset code, ordered labels, test revision IDs, groups
+and judgments. It relies on upstream immutable revision assignment.
+
+Each run writes a private directory under `/outputs`. Keep `head.safetensors`
+and `review-queue.json` on the worker. The queue contains only pending IDs,
+ranked by mean absolute distance to 0.5 across labels. Send the most uncertain
+records through authorized human review before preparing the next training
+snapshot. No prediction becomes a label. Open only the aggregate
+`training-summary.json` in LX-Annotate after local disclosure review. Its
+presence marks a completed run. The selected count measures shortlisted
+records, independent of how many labels clinicians later confirm.
 
 ## Independent GPU jobs on LuxNix
 

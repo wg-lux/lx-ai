@@ -15,6 +15,7 @@ dependencies = [
   "pyyaml>=6.0.2",
   "pydantic>=2.12.5",
   "torch==2.11.0",
+  "safetensors>=0.7.0",
   "numpy>=2.3.5",
   "torchvision==0.26.0",
   "psycopg[binary]>=3.3.2",
@@ -41,6 +42,7 @@ requires-python = ">=3.12,<3.13"
 
 [project.scripts]
 lx-ai = "lx_ai.training.container:main"
+lx-ai-text = "lx_ai.training.text:main"
 
 [project.optional-dependencies]
 dev = [
