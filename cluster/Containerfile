@@ -1,0 +1,20 @@
+# The site supplies a digest-pinned Python 3.12 runtime with uv and native libraries.
+ARG RUNTIME_IMAGE
+FROM ${RUNTIME_IMAGE} AS source
+WORKDIR /opt/lx-ai
+COPY pyproject.toml uv.lock README.md LICENSE ./
+COPY lx_ai/ ./lx_ai/
+COPY config/ ./config/
+
+FROM source AS dependencies
+ENV UV_PYTHON_DOWNLOADS=never UV_NO_CACHE=1
+RUN uv sync --locked --no-dev --no-editable --python python3.12
+
+FROM ${RUNTIME_IMAGE}
+WORKDIR /opt/lx-ai
+COPY --from=dependencies /opt/lx-ai/.venv ./.venv
+COPY --from=source /opt/lx-ai/config ./config
+ENV PATH="/opt/lx-ai/.venv/bin:${PATH}" PYTHONDONTWRITEBYTECODE=1
+USER 10001:10001
+RUN python -c "import lx_ai.training.container, lx_ai.ai_model_training.trainer_gastronet_multilabel"
+CMD ["python", "-m", "lx_ai.training.container", "--cpus", "1"]

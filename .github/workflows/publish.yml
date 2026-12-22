@@ -85,6 +85,16 @@ jobs:
       - name: Check metadata
         run: uvx --from "twine>=6.2,<7" twine check --strict dist/*
 
+      - name: Verify the installed trainer outside the checkout
+        run: |
+          uv sync --locked --no-dev --no-install-project
+          uv pip install --no-deps dist/*.whl
+          uv pip check
+          source .venv/bin/activate
+          cd "$RUNNER_TEMP"
+          lx-ai --help
+          python -I -c "from importlib.util import find_spec; import lx_ai.ai_model_training.trainer_gastronet_multilabel; assert find_spec('lx_ai.urls')"
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist

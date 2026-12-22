@@ -42,9 +42,7 @@ MIDDLEWARE = [
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
 ]
 
-ROOT_URLCONF = "config.urls"
-
-WSGI_APPLICATION = "config.wsgi.application"
+ROOT_URLCONF = "lx_ai.urls"
 
 TEMPLATES = [
     {

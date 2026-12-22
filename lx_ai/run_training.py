@@ -216,6 +216,11 @@ def main(
     kv("Device", cfg.device)
     kv("Seed", cfg.random_seed)
     kv("Epochs", cfg.num_epochs)
+    kv("Loader workers", cfg.loader_workers)
+    kv("Prefetch per worker", cfg.prefetch_factor if cfg.loader_workers else "off")
+    kv("Precision", "BF16 forward" if cfg.bf16 else "FP32")
+    kv("Reviewed labels only", cfg.reviewed_only)
+    kv("Frozen registry", cfg.frozen_registry)
     kv("Backbone checkpoint", cfg.backbone_checkpoint)
     kv("Total buckets", cfg.bucket_policy.num_buckets)
 

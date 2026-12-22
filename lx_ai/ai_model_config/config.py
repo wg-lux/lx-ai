@@ -107,6 +107,12 @@ class TrainingConfigDataDict(TypedDict):
 
     num_epochs: int
     batch_size: int
+    loader_workers: int
+    prefetch_factor: int
+    bf16: bool
+    frozen_registry: bool
+    reviewed_only: bool
+    log_interval: int
     val_split: float
     test_split: float
 
@@ -256,6 +262,12 @@ class TrainingConfig(AppBaseModel):
     # -------------------------------------------------------------------------
     num_epochs: int = Field(default=35, ge=1)
     batch_size: int = Field(default=32, ge=1)
+    loader_workers: int = Field(default=4, ge=0)
+    prefetch_factor: int = Field(default=2, ge=1)
+    bf16: bool = False
+    frozen_registry: bool = False
+    reviewed_only: bool = False
+    log_interval: int = Field(default=100, ge=1)
 
     # val_split: float = Field(default=0.2, ge=0.0, le=1.0)
     # test_split: float = Field(default=0.1, ge=0.0, le=1.0)

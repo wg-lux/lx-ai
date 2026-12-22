@@ -27,6 +27,148 @@ The framework provides an end-to-end pipeline covering:
 ---
 
 
+## Independent GPU jobs on LuxNix
+
+[The Job renderer](cluster/job.nix) targets the dedicated training nodes in
+LuxNix's Kubernetes deployment. Each Job runs one LX-AI training configuration
+on one GPU. Scale independent experiments by scheduling separate Jobs with
+distinct, versioned configurations. Keep concurrency within the GPU quota and
+the measured read capacity of PostgreSQL and the input volume. This entrypoint
+does not consume Celery deliveries, run on the stateless atomic compute pool,
+share gradients across hosts or promote models.
+
+### Deploy an approved training job from LX-Annotate
+
+On the LX-Annotate host, add `(import ./cluster/deploy.nix approvedTraining)`
+to the NixOS module imports alongside the LuxNix approved-job module.
+Define `approvedTraining` in the site configuration with the following fields.
+
+- `target = "local"` selects this host by its Kubernetes hostname label.
+  For `target = "remote"`, supply the approved server label in `remoteNode`.
+  Both require a dedicated GPU node and an explicit `job.cpus` allocation.
+- `job` contains the renderer arguments below. Supply immutable reviewed
+  inputs. Use `kubeconfigFile` for the protected runtime credential path
+  with verified server TLS and client certificates. Never put its contents in Nix.
+- `api` supplies `centerId`, a fresh canonical `jobId` UUID and the restricted
+  LX-Annotate `socketGroup`. Keep the Job until approval is retired and
+  audit evidence is reconciled. Deletion while enabled permits resubmission.
+
+Use the authenticated LX-Annotate session at
+`/endoreg-api/settings/application/model_training/lx-ai/<center_id>/<job_id>/`.
+GET checks status. POST with CSRF protection and no body deploys the approved
+Job. On the model training page, enter the center ID and approval UUID, check
+the status and start only a ready job. After a timeout, check the status before
+another submission. Only the submitting actor can monitor an
+accepted Job. Neither operation takes addresses, credentials or job overrides.
+The operator provisions the cluster and admission policy separately.
+
+For an isolated CPU-only local run with the same approved mounts and production
+settings, set `device: cpu`, disable BF16 and run `lx-ai --device cpu`.
+Use `--cpus` to reserve capacity for other workloads. Without that ceiling
+the trainer uses its CPU affinity capped by the visible cgroup v2 quota.
+Each configured loader worker consumes one slot. PyTorch uses the remaining
+threads. The GPU profile fails on missing CUDA and never switches to CPU.
+
+### Build and render
+
+Use a site-approved, digest-pinned Linux Python 3.12 base with uv, CUDA driver
+compatibility and the native libraries required by Torch and OpenCV. The
+[Containerfile](cluster/Containerfile) installs the locked project without
+development groups. Run from a reviewed checkout with the site's image
+reference in `RUNTIME_IMAGE` and the target build tag in `TRAINER_IMAGE`.
+
+```sh
+podman build --build-arg RUNTIME_IMAGE="$RUNTIME_IMAGE" -f cluster/Containerfile -t "$TRAINER_IMAGE" .
+```
+
+Pass the published trainer digest as `image` to the Nix function. The other
+required arguments are the namespace, two ConfigMap names (`runtimeConfig`,
+`trainingConfig`), a Secret name (`credentials`) and distinct encrypted PVC
+names (`inputs`, `outputs`). Render an attribute set supplied by the site
+with the command below. The result uses generateName for independent runs.
+
+```sh
+nix-instantiate --eval --strict --json --expr "import ./cluster/job.nix (import $SITE_JOB_ARGS)"
+```
+
+Use an absolute Nix file path for `SITE_JOB_ARGS`. Inspect the result before
+submission. The renderer never contacts the cluster. It reserves a dedicated
+GPU, one CPU and 32 GiB by default. Override `cpus`, `memory` and
+`deadlineSeconds` for the node pool. The default deadline is 24 hours.
+
+### Provision each job
+
+- Supply non-secret Django database host, port, user, name and a provisioned
+  Endoreg `LX_RUNTIME_ROOT` through the runtime ConfigMap. Use a center-scoped
+  read-only database role. Restrict network access to authorized services.
+  Configure trusted CA and client authentication through site provisioning.
+  PostgreSQL uses `verify-full`. The Secret provides `password` and
+  `django-secret-key`. Never provision master keys in this image or manifest.
+- Mount a frozen input snapshot at `/inputs`. Provide `checkpoints/`,
+  `frames/` and `bucket_registry/video_bucket_registry.json`. Mount only
+  independently verified, approved processed frame images and trusted offline
+  weights on encrypted storage. The training reader expects directly readable
+  research inputs. Never point it at raw media, protected FileField ciphertext
+  or a live clinical storage tree. Use the existing frame path remapping
+  settings when the approved mount differs from the original directory.
+- Verify patient-separated split membership and snapshot provenance outside
+  the Job. The frozen registry protects existing video assignments. It cannot
+  establish patient separation or bind a frame to an immutable media revision.
+  Reconcile conflicting human labels before submission. The reviewed query
+  uses the shared Endoreg frame selection and approved video predicates.
+- Supply a complete `training.yml` in the training ConfigMap. Apply the
+  following settings to the dataset, labelset, bucket policy and backbone
+  already approved for this experiment. For GastroNet provide an explicit
+  checkpoint under `/inputs/checkpoints`. ImageNet downloads are disabled.
+
+```yaml
+base_dir: /inputs
+training_root: /inputs
+checkpoints_dir: /inputs/checkpoints
+runs_dir: /outputs
+create_dirs: false
+data_source: postgres
+device: cuda
+frozen_registry: true
+save_bucket_snapshot: false
+reviewed_only: true
+treat_unlabeled_as_negative: false
+frame_materialization:
+  enabled: false
+loader_workers: 0
+prefetch_factor: 2
+log_interval: 100
+bf16: false
+```
+
+### Observe and recover
+
+The trainer emits JSON events on stderr with an opaque run ID. Follow
+`training.started`, `training.resources`, `training.data`, `training.progress`, `training.epoch`,
+`training.saved` and `training.completed`. Progress reports the running
+epoch loss, samples per second and peak allocated GPU bytes. A null F1
+means F1 was unavailable. Inspect the saved selection metric for the
+distinction between validation loss and F1. The trainer calculates class
+weights exclusively from the training split, so historical runs that used
+all labels are not directly comparable.
+
+Allow UID 10001 to write the encrypted output claim. Each run owns a private
+directory under `/outputs`. Consume its model and metadata only after the
+Job succeeds. A failure reports the phase and exception class. A killed
+process may emit no final event. Inspect container exit status, resource
+limits and the last progress event. Automatic retries are disabled. Keep
+partial runs separate and resubmit from a verified snapshot under a new ID.
+There is no mid-epoch resume or automatic model registration.
+
+For one CPU keep workers at zero. With more CPUs reserve one for training.
+Positive worker counts reuse spawned workers between epochs. Size shared
+memory for prefetched batches and account for per-worker dataset copies.
+Validation and test use one host buffer for logits and reuse targets and masks.
+Host metadata and logits still grow with dataset size. Compare throughput,
+peak memory and validation quality on the same approved sample before enabling
+BF16. Only the training forward pass uses BF16. The masked focal loss stays
+in FP32. Unsupported devices fail admission to BF16 training.
+
 ## Branches and PyPI Releases
 
 LX-AI is distributed through PyPI under the package name

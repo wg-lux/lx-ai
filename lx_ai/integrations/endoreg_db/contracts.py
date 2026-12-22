@@ -16,6 +16,8 @@ class DatasetRepository(Protocol):
     def get_annotations(
         self,
         dataset_id: int,
+        *,
+        reviewed_only: bool = False,
     ) -> list[AnnotationDTO]: ...
 
 
