@@ -3,7 +3,10 @@ from __future__ import annotations
 import os
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from lx_ai.ai_model_training.trainer_gastronet_multilabel import TrainResult
 
 # =============================================================================
 # DJANGO ENVIRONMENT SELECTION
@@ -78,7 +81,7 @@ from lx_ai.utils.path_diagnostics import (  # noqa: E402
 # TRAINER TYPE CONTRACT
 # =============================================================================
 
-TrainFunction = Callable[[TrainingConfig], dict[str, Any]]
+TrainFunction = Callable[[TrainingConfig], "TrainResult"]
 
 
 # =============================================================================

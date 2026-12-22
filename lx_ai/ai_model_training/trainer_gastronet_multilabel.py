@@ -21,6 +21,7 @@ from lx_ai.ai_model_config.config import TrainingConfig
 from lx_ai.ai_model_dataset.dataset import (
     EndoMultiLabelDataset,
     MultiLabelDatasetSpec,
+    TorchSample,
 )
 from lx_ai.ai_model_matrics.metrics import (
     compute_metrics,
@@ -82,7 +83,7 @@ def _label_has_version(lbl: Any, version: int) -> bool:
 
     label_sets = _get(lbl, "label_sets", None)
     if isinstance(label_sets, list):
-        for ls in cast(List[Any], label_sets):
+        for ls in label_sets:
             v = _get(ls, "version", None)
             if isinstance(v, int) and v == version:
                 return True
@@ -538,7 +539,7 @@ def _tensor_row_as_floats(x: torch.Tensor, max_items: int = 12) -> List[float]:
     Pylance-friendly conversion for debug printing (avoids Tensor.tolist() Unknown warnings).
     """
     arr = x.detach().to("cpu").flatten().numpy()
-    out = [float(v) for v in cast(np.ndarray, arr)[:max_items]]
+    out = [float(v) for v in arr[:max_items]]
     return out
 
 
@@ -548,7 +549,13 @@ def _has_any_known_negative(targets: torch.Tensor, masks: torch.Tensor) -> bool:
     return bool(((m == 1) & (t == 0)).any().item())
 
 
-def _loader(dataset, config: TrainingConfig, device: torch.device, *, training: bool):
+def _loader(
+    dataset: EndoMultiLabelDataset,
+    config: TrainingConfig,
+    device: torch.device,
+    *,
+    training: bool,
+) -> DataLoader[TorchSample]:
     workers = config.loader_workers if training else 0
     return DataLoader(
         dataset,
@@ -563,11 +570,19 @@ def _loader(dataset, config: TrainingConfig, device: torch.device, *, training: 
 
 
 @torch.inference_mode()
-def _evaluate(model, loader, device, criterion):
+def _evaluate(
+    model: torch.nn.Module,
+    loader: DataLoader[TorchSample],
+    device: torch.device,
+    criterion: TrainingFocalLoss,
+) -> tuple[float, torch.Tensor, torch.Tensor, torch.Tensor]:
+    dataset = loader.dataset
+    if not isinstance(dataset, EndoMultiLabelDataset):
+        raise TypeError("Evaluation requires an EndoMultiLabelDataset")
     model.eval()
     total = torch.zeros((), device=device)
     # Reserve one CPU buffer. Never retain all evaluation outputs on the accelerator.
-    logits = torch.empty_like(loader.dataset.labels)
+    logits = torch.empty_like(dataset.labels)
     offset = 0
     for images, targets, masks in loader:
         output = model(images.to(device, non_blocking=True))
@@ -581,7 +596,7 @@ def _evaluate(model, loader, device, criterion):
     loss = total.item() / len(loader)
     if offset != len(logits) or not math.isfinite(loss):
         raise ValueError("Incomplete or non-finite evaluation")
-    return loss, logits, loader.dataset.labels, loader.dataset.masks
+    return loss, logits, dataset.labels, dataset.masks
 
 
 def train_gastronet_multilabel(
@@ -597,9 +612,12 @@ def train_gastronet_multilabel(
     torch.manual_seed(config.random_seed)
     random.seed(config.random_seed)
     np.random.seed(config.random_seed % 2**32)
+    runs_dir = config.runs_dir
+    if runs_dir is None:
+        raise ValueError("Training requires a resolved runs directory")
     data = build_dataset_for_training(config=config)
 
-    image_paths_str: List[str] = cast(List[str], data["image_paths"])
+    image_paths_str: List[str] = data["image_paths"]
     image_paths: List[Path] = [Path(p) for p in image_paths_str]
 
     label_vectors: List[List[Optional[int]]] = data["label_vectors"]
@@ -610,16 +628,12 @@ def train_gastronet_multilabel(
     old_exam_ids: List[Optional[int]] = data.get(
         "old_examination_ids", [None] * len(image_paths)
     )
-    dataset_ids_per_frame: List[int] = cast(
-        List[int], data.get("dataset_ids_per_frame", [])
-    )
-    video_ids: List[int] = cast(List[int], data.get("video_ids", []))
-    annotators_per_frame: List[List[Any]] = cast(
-        List[List[Any]], data.get("annotators_per_frame", [])
-    )
-    train_indices = cast(List[int], data["train_indices"])
-    val_indices = cast(List[int], data["val_indices"])
-    test_indices = cast(List[int], data["test_indices"])
+    dataset_ids_per_frame: List[int] = data.get("dataset_ids_per_frame", [])
+    video_ids: List[int] = data.get("video_ids", [])
+    annotators_per_frame: List[List[Any]] = data.get("annotators_per_frame", [])
+    train_indices = data["train_indices"]
+    val_indices = data["val_indices"]
+    test_indices = data["test_indices"]
 
     (
         label_vectors,
@@ -651,9 +665,7 @@ def train_gastronet_multilabel(
     else:
         annotation_positive_count = int(data.get("annotation_positive_count", 0))
         annotation_negative_count = int(data.get("annotation_negative_count", 0))
-        allocation_diagnostics = cast(
-            Dict[str, Any], data.get("allocation_diagnostics", {})
-        )
+        allocation_diagnostics = data.get("allocation_diagnostics", {})
 
         _print_annotation_summary(
             pos_count=annotation_positive_count,
@@ -692,9 +704,9 @@ def train_gastronet_multilabel(
 
         subsection("BUCKET SPLIT POLICY")
 
-        bucket_policy = cast(Dict[str, Any], data.get("bucket_policy", {}))
-        bucket_sizes = cast(Dict[str, int], data.get("bucket_sizes", {}))
-        role_sizes = cast(Dict[str, int], data.get("role_sizes", {}))
+        bucket_policy = data.get("bucket_policy", {})
+        bucket_sizes = data.get("bucket_sizes", {})
+        role_sizes = data.get("role_sizes", {})
 
         kv("Num buckets", bucket_policy.get("num_buckets", "N/A"))
         kv("Validation buckets", bucket_policy.get("validation_buckets", []))
@@ -704,8 +716,8 @@ def train_gastronet_multilabel(
         if bucket_sizes:
             print()
             table_header("Bucket", "Frames")
-            for bucket_id in sorted(bucket_sizes.keys(), key=lambda x: int(x)):
-                print(f"{bucket_id:<12} {bucket_sizes[bucket_id]:<12d}")
+            for bucket_name in sorted(bucket_sizes, key=int):
+                print(f"{bucket_name:<12} {bucket_sizes[bucket_name]:<12d}")
 
         if role_sizes:
             print()
@@ -730,8 +742,8 @@ def train_gastronet_multilabel(
     # Fallback to old frame/exam hashing only for backward compatibility.
     # ---------------------------------------------------------
 
-    bucket_map = cast(Dict[str, int], data.get("bucket_map", {}))
-    bucket_ids_per_sample = cast(List[int], data.get("bucket_ids_per_sample", []))
+    bucket_map = data.get("bucket_map", {})
+    bucket_ids_per_sample = data.get("bucket_ids_per_sample", [])
 
     if config.save_bucket_snapshot and (not bucket_map or not bucket_ids_per_sample):
         bucket_map = {}
@@ -748,8 +760,6 @@ def train_gastronet_multilabel(
     # ---------------------------------------------------------
     # OPTIONAL SNAPSHOT SAVE
     # ---------------------------------------------------------
-
-    # save_choice = input("\nDo you want to save bucket snapshot? (y/n): ").strip().lower()
 
     if config.save_bucket_snapshot:
         if bucket_ids_per_sample:
@@ -824,7 +834,7 @@ def train_gastronet_multilabel(
         label_vectors = cleaned_vectors
         label_masks = cleaned_masks
 
-    reports_dir = Path(config.runs_dir) / f"dataset_{config.dataset_uuid}_reports"
+    reports_dir = runs_dir / f"dataset_{config.dataset_uuid}_reports"
     json_path, label_csv, exam_csv = write_data_validation_report(
         out_dir=reports_dir,
         dataset_uuid=config.dataset_uuid,
@@ -849,9 +859,9 @@ def train_gastronet_multilabel(
 
     def subset(
         indices: Sequence[int],
-        paths=image_paths,
-        vectors=label_vectors,
-        masks=label_masks,
+        paths: Sequence[Path] = image_paths,
+        vectors: Sequence[list[int | None]] = label_vectors,
+        masks: Sequence[list[int]] = label_masks,
     ) -> EndoMultiLabelDataset:
         return EndoMultiLabelDataset(
             MultiLabelDatasetSpec(
@@ -1082,13 +1092,13 @@ def train_gastronet_multilabel(
             subsection("VAL PER-LABEL METRICS (POSITIVES-ONLY)")
             table_header("Label", "Recall+", "MeanProb+", "PosSup", "Known", "Unknown")
 
-            for j, stats in enumerate(val_pos_per_label_metrics["per_label"]):
+            for j, pos_stats in enumerate(val_pos_per_label_metrics["per_label"]):
                 name = _label_name(labels_any[j])
-                r = stats["recall_pos"]
-                mp = stats["mean_prob_pos"]
-                ps = stats["positive_support"]
-                kc = stats["known_count"]
-                uc = stats["unknown_count"]
+                r = pos_stats["recall_pos"]
+                mp = pos_stats["mean_prob_pos"]
+                ps = pos_stats["positive_support"]
+                kc = pos_stats["known_count"]
+                uc = pos_stats["unknown_count"]
 
                 if r is None or mp is None:
                     print(f"{name:20s} {'N/A':>8} {'N/A':>10} {ps:8d} {kc:8d} {uc:8d}")
@@ -1102,7 +1112,7 @@ def train_gastronet_multilabel(
         if val_loader is not None:
             metric = "val_f1" if val_metrics is not None else "val_loss"
             score = float(val_metrics["f1"]) if val_metrics is not None else val_loss
-            if best_epoch is None or (
+            if best_score is None or (
                 score > best_score if val_metrics is not None else score < best_score
             ):
                 best_score = score
@@ -1212,13 +1222,13 @@ def train_gastronet_multilabel(
         subsection("TEST PER-LABEL METRICS (POSITIVES-ONLY)")
         table_header("Label", "Recall+", "MeanProb+", "PosSup", "Known", "Unknown")
 
-        for j, stats in enumerate(test_pos_per_label_metrics["per_label"]):
+        for j, pos_stats in enumerate(test_pos_per_label_metrics["per_label"]):
             name = _label_name(labels_any[j])
-            r = stats["recall_pos"]
-            mp = stats["mean_prob_pos"]
-            ps = stats["positive_support"]
-            kc = stats["known_count"]
-            uc = stats["unknown_count"]
+            r = pos_stats["recall_pos"]
+            mp = pos_stats["mean_prob_pos"]
+            ps = pos_stats["positive_support"]
+            kc = pos_stats["known_count"]
+            uc = pos_stats["unknown_count"]
 
             if r is None or mp is None:
                 print(f"{name:20s} {'N/A':>8} {'N/A':>10} {ps:8d} {kc:8d} {uc:8d}")
@@ -1228,7 +1238,6 @@ def train_gastronet_multilabel(
         print("-" * 80)
 
     # Save
-    runs_dir = Path(config.runs_dir)
 
     run_name = f"dataset_{config.dataset_uuid}_{config.backbone_name}_v{config.labelset_version_to_train}_multilabel"
     model_path = runs_dir / f"{run_name}.pth"

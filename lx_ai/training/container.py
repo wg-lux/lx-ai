@@ -15,6 +15,9 @@ from lx_ai.ai_model_config.config import TrainingConfig
 from lx_ai.utils.logging_utils import event
 
 
+OUTPUT_ROOT = Path("/outputs")
+
+
 def cpu_budget(
     requested: int | None, quota: Path = Path("/sys/fs/cgroup/cpu.max")
 ) -> int:
@@ -68,7 +71,7 @@ def validate_container(config: TrainingConfig, cpus: int, device: str = "cuda") 
 
 
 def validate_mounts(config: TrainingConfig) -> None:
-    if config.runs_dir != Path("/outputs") or config.training_root != Path("/inputs"):
+    if config.runs_dir != OUTPUT_ROOT or config.training_root != Path("/inputs"):
         raise ValueError("Use the designated input and output mounts")
     if (
         config.backbone_checkpoint
@@ -94,10 +97,11 @@ def main() -> None:
         with redirect_stdout(None):
             from lx_ai.run_training import main as run_training
             from lx_ai.ai_model_training.trainer_gastronet_multilabel import (
+                TrainResult,
                 train_gastronet_multilabel,
             )
 
-            def train(config: TrainingConfig):
+            def train(config: TrainingConfig) -> TrainResult:
                 nonlocal phase
                 phase = "admission"
                 cpus = cpu_budget(args.cpus)
@@ -112,7 +116,7 @@ def main() -> None:
                     threads=threads,
                     workers=config.loader_workers,
                 )
-                output = ensure_directory(Path(config.runs_dir) / run, dir_mode=0o700)
+                output = ensure_directory(OUTPUT_ROOT / run, dir_mode=0o700)
                 phase = "training"
                 return train_gastronet_multilabel(
                     config.model_copy(update={"runs_dir": output}), run_id=run
