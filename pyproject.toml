@@ -19,7 +19,7 @@ dependencies = [
   "torchvision==0.26.0",
   "psycopg[binary]>=3.3.2",
   "endoreg-db==2.0.2",
-  "lx-dtypes>=0.7.6",
+  "lx-dtypes==0.9.4",
   "gdown>=5.2.0",
   "pytest-xdist>=3.8.0",
   "pytest-cov>=7.0.0",
