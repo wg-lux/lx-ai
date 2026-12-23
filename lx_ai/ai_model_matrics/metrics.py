@@ -49,9 +49,33 @@ def _require_same_shape(
         )
 
 
-# -----------------------------------------------------------------------------
-# Main API (same meaning as endoreg_db version)
-# -----------------------------------------------------------------------------
+def _metric_inputs(
+    logits: torch.Tensor, targets: torch.Tensor, masks: torch.Tensor, threshold: float
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    _require_2d("logits", logits)
+    _require_2d("targets", targets)
+    _require_2d("masks", masks)
+    _require_same_shape("logits", logits, "targets", targets)
+    _require_same_shape("logits", logits, "masks", masks)
+    probs = torch.sigmoid(logits)
+    preds = (probs >= threshold).to(dtype=torch.int64)
+    return probs, preds, targets.to(dtype=torch.int64), masks.to(dtype=torch.int64)
+
+
+def _counts(preds: torch.Tensor, targets: torch.Tensor) -> tuple[int, int, int]:
+    tp = int(((preds == 1) & (targets == 1)).sum().item())
+    fp = int(((preds == 1) & (targets == 0)).sum().item())
+    fn = int(((preds == 0) & (targets == 1)).sum().item())
+    return tp, fp, fn
+
+
+def _scores(tp: int, fp: int, fn: int) -> tuple[float, float, float]:
+    precision = tp / (tp + fp + _EPS)
+    recall = tp / (tp + fn + _EPS)
+    f1 = 2 * precision * recall / (precision + recall + _EPS)
+    return precision, recall, f1
+
+
 def compute_metrics(
     logits: torch.Tensor,
     targets: torch.Tensor,
@@ -77,31 +101,7 @@ def compute_metrics(
     if not (0.0 <= threshold <= 1.0):
         raise ValueError(f"threshold must be in [0,1]. Got {threshold}")
 
-    _require_2d("logits", logits)
-    _require_2d("targets", targets)
-    _require_2d("masks", masks)
-    _require_same_shape("logits", logits, "targets", targets)
-    _require_same_shape("logits", logits, "masks", masks)
-
-    # ---- predictions (sigmoid + threshold) ----
-    probs: torch.Tensor = torch.sigmoid(logits)
-    preds_i: torch.Tensor = (probs >= threshold).to(dtype=torch.int64)
-
-    # ---- enforce integer tensors for metric math ----
-    targets_i: torch.Tensor = targets.to(dtype=torch.int64)
-    masks_i: torch.Tensor = masks.to(dtype=torch.int64)
-
-    # ---- only evaluate where mask == 1 ----
-    """preds_i = preds_i * masks_i
-    targets_i = targets_i * masks_i
-
-    # ---- global confusion counts ----
-    tp: int = int((preds_i * targets_i).sum().item())
-    fp: int = int((preds_i * (1 - targets_i)).sum().item())
-    fn: int = int(((1 - preds_i) * targets_i).sum().item())
-    tn: int = int(((1 - preds_i) * (1 - targets_i)).sum().item())
-
-"""
+    _, preds_i, targets_i, masks_i = _metric_inputs(logits, targets, masks, threshold)
     # ---- only evaluate where mask == 1 (TRUE ignore semantics) ----
     valid: torch.Tensor = masks_i == 1
 
@@ -110,14 +110,9 @@ def compute_metrics(
     t_all: torch.Tensor = targets_i[valid]
 
     # ---- global confusion counts over VALID entries only ----
-    tp: int = int(((p_all == 1) & (t_all == 1)).sum().item())
-    fp: int = int(((p_all == 1) & (t_all == 0)).sum().item())
-    fn: int = int(((p_all == 0) & (t_all == 1)).sum().item())
-    tn: int = int(((p_all == 0) & (t_all == 0)).sum().item())
-
-    precision: float = float(tp / (tp + fp + _EPS))
-    recall: float = float(tp / (tp + fn + _EPS))
-    f1: float = float(2 * precision * recall / (precision + recall + _EPS))
+    tp, fp, fn = _counts(p_all, t_all)
+    tn = int(((p_all == 0) & (t_all == 0)).sum().item())
+    precision, recall, f1 = _scores(tp, fp, fn)
     accuracy: float = float((tp + tn) / (tp + tn + fp + fn + _EPS))
 
     # ---- per-label metrics ----
@@ -125,34 +120,17 @@ def compute_metrics(
     num_labels: int = int(targets_i.shape[1])
 
     for j in range(num_labels):
-        t_j: torch.Tensor = targets_i[:, j]
-        p_j: torch.Tensor = preds_i[:, j]
-        m_j: torch.Tensor = masks_i[:, j]
-
-        valid_idx: torch.Tensor = m_j == 1
-        valid_count: int = int(valid_idx.sum().item())
-
+        valid_idx = valid[:, j]
+        valid_count = int(valid_idx.sum().item())
         if valid_count == 0:
             per_label.append(
                 {"precision": None, "recall": None, "f1": None, "support": 0}
             )
             continue
 
-        t_j = t_j[valid_idx]
-        p_j = p_j[valid_idx]
-
-        tp_j: int = int(((p_j == 1) & (t_j == 1)).sum().item())
-        fp_j: int = int(((p_j == 1) & (t_j == 0)).sum().item())
-        fn_j: int = int(((p_j == 0) & (t_j == 1)).sum().item())
-
-        precision_j: float = float(tp_j / (tp_j + fp_j + _EPS))
-        recall_j: float = float(tp_j / (tp_j + fn_j + _EPS))
-        f1_j: float = float(
-            2 * precision_j * recall_j / (precision_j + recall_j + _EPS)
-        )
-
-        # same meaning as old code:
-        # support = number of positives among valid targets for that label
+        t_j = targets_i[:, j][valid_idx]
+        p_j = preds_i[:, j][valid_idx]
+        precision_j, recall_j, f1_j = _scores(*_counts(p_j, t_j))
         support: int = int(t_j.sum().item())
 
         per_label.append(
@@ -205,18 +183,7 @@ def compute_pos_only_metrics(
     Metrics that remain meaningful when there are NO known negatives.
     Evaluates only on positions where (mask==1 and target==1).
     """
-    _require_2d("logits", logits)
-    _require_2d("targets", targets)
-    _require_2d("masks", masks)
-    _require_same_shape("logits", logits, "targets", targets)
-    _require_same_shape("logits", logits, "masks", masks)
-
-    probs = torch.sigmoid(logits)
-    preds = (probs >= threshold).to(dtype=torch.int64)
-
-    t = targets.to(dtype=torch.int64)
-    m = masks.to(dtype=torch.int64)
-
+    probs, preds, t, m = _metric_inputs(logits, targets, masks, threshold)
     pos_valid = (m == 1) & (t == 1)
     num_pos = int(pos_valid.sum().item())
 
@@ -252,18 +219,7 @@ def compute_pos_only_metrics_per_label(
     Unknown labels are ignored for recall/probability computation.
     """
 
-    _require_2d("logits", logits)
-    _require_2d("targets", targets)
-    _require_2d("masks", masks)
-    _require_same_shape("logits", logits, "targets", targets)
-    _require_same_shape("logits", logits, "masks", masks)
-
-    probs = torch.sigmoid(logits)
-    preds = (probs >= threshold).to(dtype=torch.int64)
-
-    t = targets.to(dtype=torch.int64)
-    m = masks.to(dtype=torch.int64)
-
+    probs, preds, t, m = _metric_inputs(logits, targets, masks, threshold)
     num_labels = int(t.shape[1])
     per_label: List[PosOnlyPerLabelMetrics] = []
 
@@ -279,20 +235,10 @@ def compute_pos_only_metrics_per_label(
         pos_valid = (m_j == 1) & (t_j == 1)
         positive_support = int(pos_valid.sum().item())
 
-        if positive_support == 0:
-            per_label.append(
-                {
-                    "recall_pos": None,
-                    "mean_prob_pos": None,
-                    "positive_support": 0,
-                    "known_count": known_count,
-                    "unknown_count": unknown_count,
-                }
-            )
-            continue
-
-        recall_pos = float((p_j[pos_valid] == 1).float().mean().item())
-        mean_prob_pos = float(prob_j[pos_valid].mean().item())
+        recall_pos = mean_prob_pos = None
+        if positive_support:
+            recall_pos = float((p_j[pos_valid] == 1).float().mean().item())
+            mean_prob_pos = float(prob_j[pos_valid].mean().item())
 
         per_label.append(
             {

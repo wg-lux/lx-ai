@@ -40,16 +40,17 @@ class TestDistributionReport:
             "test_indices": [3],
         }
 
-    def test_write_data_validation_report_creates_files(self, tmp_path: Path) -> None:
-        # checks report json and csv files are created
-        data = self._dataset()
-
-        json_path, label_csv, exam_csv = write_data_validation_report(
+    def _write(self, tmp_path: Path, **overrides) -> tuple[Path, Path, Path]:
+        return write_data_validation_report(
             out_dir=tmp_path,
             dataset_uuid="test_ds",
             labels_any=self._labels(),
-            **data,
+            **(self._dataset() | overrides),
         )
+
+    def test_write_data_validation_report_creates_files(self, tmp_path: Path) -> None:
+        # checks report json and csv files are created
+        json_path, label_csv, exam_csv = self._write(tmp_path)
 
         assert json_path.exists()
         assert label_csv.exists()
@@ -60,14 +61,7 @@ class TestDistributionReport:
         tmp_path: Path,
     ) -> None:
         # checks json report contains expected sections
-        data = self._dataset()
-
-        json_path, _, _ = write_data_validation_report(
-            out_dir=tmp_path,
-            dataset_uuid="test_ds",
-            labels_any=self._labels(),
-            **data,
-        )
+        json_path, _, _ = self._write(tmp_path)
 
         report = json.loads(json_path.read_text(encoding="utf-8"))
 
@@ -83,14 +77,7 @@ class TestDistributionReport:
         tmp_path: Path,
     ) -> None:
         # checks report contains train validation and test summaries
-        data = self._dataset()
-
-        json_path, _, _ = write_data_validation_report(
-            out_dir=tmp_path,
-            dataset_uuid="test_ds",
-            labels_any=self._labels(),
-            **data,
-        )
+        json_path, _, _ = self._write(tmp_path)
 
         report = json.loads(json_path.read_text(encoding="utf-8"))
         split_names = [split["split_name"] for split in report["splits"]]
@@ -102,14 +89,7 @@ class TestDistributionReport:
         tmp_path: Path,
     ) -> None:
         # checks positives negatives known and unknown counts are computed
-        data = self._dataset()
-
-        json_path, _, _ = write_data_validation_report(
-            out_dir=tmp_path,
-            dataset_uuid="test_ds",
-            labels_any=self._labels(),
-            **data,
-        )
+        json_path, _, _ = self._write(tmp_path)
 
         report = json.loads(json_path.read_text(encoding="utf-8"))
         train = report["splits"][0]
@@ -132,15 +112,7 @@ class TestDistributionReport:
         tmp_path: Path,
     ) -> None:
         # checks empty split does not crash report generation
-        data = self._dataset()
-        data["test_indices"] = []
-
-        json_path, _, _ = write_data_validation_report(
-            out_dir=tmp_path,
-            dataset_uuid="test_ds",
-            labels_any=self._labels(),
-            **data,
-        )
+        json_path, _, _ = self._write(tmp_path, test_indices=[])
 
         report = json.loads(json_path.read_text(encoding="utf-8"))
         test = report["splits"][2]
@@ -151,14 +123,7 @@ class TestDistributionReport:
 
     def test_label_csv_contains_expected_columns(self, tmp_path: Path) -> None:
         # checks label csv header has all required columns
-        data = self._dataset()
-
-        _, label_csv, _ = write_data_validation_report(
-            out_dir=tmp_path,
-            dataset_uuid="test_ds",
-            labels_any=self._labels(),
-            **data,
-        )
+        _, label_csv, _ = self._write(tmp_path)
 
         with label_csv.open("r", encoding="utf-8") as f:
             reader = csv.reader(f)
@@ -179,14 +144,7 @@ class TestDistributionReport:
 
     def test_exam_csv_contains_expected_columns(self, tmp_path: Path) -> None:
         # checks exam csv header has all required columns
-        data = self._dataset()
-
-        _, _, exam_csv = write_data_validation_report(
-            out_dir=tmp_path,
-            dataset_uuid="test_ds",
-            labels_any=self._labels(),
-            **data,
-        )
+        _, _, exam_csv = self._write(tmp_path)
 
         with exam_csv.open("r", encoding="utf-8") as f:
             reader = csv.reader(f)
@@ -204,14 +162,7 @@ class TestDistributionReport:
         self, tmp_path: Path, capsys
     ) -> None:
         # checks console printer outputs report sections
-        data = self._dataset()
-
-        json_path, _, _ = write_data_validation_report(
-            out_dir=tmp_path,
-            dataset_uuid="test_ds",
-            labels_any=self._labels(),
-            **data,
-        )
+        json_path, _, _ = self._write(tmp_path)
 
         report = json.loads(json_path.read_text(encoding="utf-8"))
         print_data_validation_report_to_console(report)

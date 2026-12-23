@@ -13,9 +13,9 @@ def ann(
     *,
     annotation_id: int,
     frame_id: int,
-    video_id: int,
+    video_id: int = 1,
     frame_number: int,
-    label_id: int,
+    label_id: int = 1,
     value: bool | None = True,
 ) -> dict:
     """Construct a synthetic annotation matching the repository contract."""
@@ -33,6 +33,13 @@ def ann(
             "frame_number": frame_number,
         },
     }
+
+
+def sequence(length: int, *, first_id: int, first_number: int) -> list[dict]:
+    return [
+        ann(annotation_id=i, frame_id=first_id + i, frame_number=first_number + i)
+        for i in range(length)
+    ]
 
 
 def frame_ids(rows: list[dict]) -> set[int]:
@@ -63,20 +70,8 @@ def test_sampler_disabled_returns_original_annotations():
     """Disabled sampling preserves the complete annotation input."""
 
     rows = [
-        ann(
-            annotation_id=1,
-            frame_id=10,
-            video_id=1,
-            frame_number=100,
-            label_id=1,
-        ),
-        ann(
-            annotation_id=2,
-            frame_id=11,
-            video_id=1,
-            frame_number=101,
-            label_id=1,
-        ),
+        ann(annotation_id=1, frame_id=10, frame_number=100),
+        ann(annotation_id=2, frame_id=11, frame_number=101),
     ]
 
     result = sample(rows, enabled=False)
@@ -88,27 +83,9 @@ def test_sampler_keeps_all_annotations_for_selected_frame():
     """Selected frames retain their complete multilabel annotations."""
 
     rows = [
-        ann(
-            annotation_id=1,
-            frame_id=10,
-            video_id=1,
-            frame_number=100,
-            label_id=1,
-        ),
-        ann(
-            annotation_id=2,
-            frame_id=10,
-            video_id=1,
-            frame_number=100,
-            label_id=2,
-        ),
-        ann(
-            annotation_id=3,
-            frame_id=11,
-            video_id=1,
-            frame_number=101,
-            label_id=1,
-        ),
+        ann(annotation_id=1, frame_id=10, frame_number=100),
+        ann(annotation_id=2, frame_id=10, frame_number=100, label_id=2),
+        ann(annotation_id=3, frame_id=11, frame_number=101),
     ]
 
     result = sample(
@@ -126,16 +103,7 @@ def test_sampler_keeps_all_annotations_for_selected_frame():
 def test_sampler_limits_frames_per_sequence():
     """Continuous sequences respect the configured frame limit."""
 
-    rows = [
-        ann(
-            annotation_id=i,
-            frame_id=1000 + i,
-            video_id=1,
-            frame_number=100 + i,
-            label_id=1,
-        )
-        for i in range(20)
-    ]
+    rows = sequence(20, first_id=1000, first_number=100)
 
     result = sample(
         rows,
@@ -152,20 +120,8 @@ def test_sampler_preserves_short_sequences():
     """Sequences below the limit retain their original frames."""
 
     rows = [
-        ann(
-            annotation_id=1,
-            frame_id=10,
-            video_id=1,
-            frame_number=100,
-            label_id=1,
-        ),
-        ann(
-            annotation_id=2,
-            frame_id=11,
-            video_id=1,
-            frame_number=101,
-            label_id=1,
-        ),
+        ann(annotation_id=1, frame_id=10, frame_number=100),
+        ann(annotation_id=2, frame_id=11, frame_number=101),
     ]
 
     result = sample(
@@ -181,13 +137,7 @@ def test_sampler_splits_sequences_by_temporal_gap():
     """A temporal gap creates independently sampled sequences."""
 
     rows = [
-        ann(
-            annotation_id=i,
-            frame_id=10 + i,
-            video_id=1,
-            frame_number=number,
-            label_id=1,
-        )
+        ann(annotation_id=i, frame_id=10 + i, frame_number=number)
         for i, number in enumerate(
             [100, 101, 1000, 1001],
             start=1,
@@ -211,13 +161,7 @@ def test_sampler_splits_sequences_by_label_change():
     """Changes in positive labels create separate sequences."""
 
     rows = [
-        ann(
-            annotation_id=i,
-            frame_id=10 + i,
-            video_id=1,
-            frame_number=100 + i,
-            label_id=label_id,
-        )
+        ann(annotation_id=i, frame_id=10 + i, frame_number=100 + i, label_id=label_id)
         for i, label_id in enumerate(
             [1, 1, 2, 2],
             start=1,
@@ -242,16 +186,7 @@ def test_sampler_splits_sequences_by_label_change():
 def test_sampler_respects_min_distance_between_selected_frames():
     """Oversized sequences enforce minimum temporal spacing."""
 
-    rows = [
-        ann(
-            annotation_id=i,
-            frame_id=1000 + i,
-            video_id=1,
-            frame_number=100 + i,
-            label_id=1,
-        )
-        for i in range(20)
-    ]
+    rows = sequence(20, first_id=1000, first_number=100)
 
     result = sample(
         rows,
@@ -278,13 +213,7 @@ def test_sampler_handles_multiple_videos_independently():
     """Each video receives an independent sampling decision."""
 
     rows = [
-        ann(
-            annotation_id=i,
-            frame_id=100 + i,
-            video_id=video_id,
-            frame_number=number,
-            label_id=1,
-        )
+        ann(annotation_id=i, frame_id=100 + i, video_id=video_id, frame_number=number)
         for i, (video_id, number) in enumerate(
             [
                 (1, 100),
@@ -312,27 +241,9 @@ def test_sampler_prefers_multilabel_frame_when_rare_label_aware():
     """Rare-label-aware sampling prioritizes informative frames."""
 
     rows = [
-        ann(
-            annotation_id=1,
-            frame_id=10,
-            video_id=1,
-            frame_number=100,
-            label_id=1,
-        ),
-        ann(
-            annotation_id=2,
-            frame_id=11,
-            video_id=1,
-            frame_number=200,
-            label_id=1,
-        ),
-        ann(
-            annotation_id=3,
-            frame_id=11,
-            video_id=1,
-            frame_number=200,
-            label_id=2,
-        ),
+        ann(annotation_id=1, frame_id=10, frame_number=100),
+        ann(annotation_id=2, frame_id=11, frame_number=200),
+        ann(annotation_id=3, frame_id=11, frame_number=200, label_id=2),
     ]
 
     result = sample(
@@ -370,20 +281,8 @@ def test_sampler_preserves_frame_zero():
     """Frame number zero remains a valid temporal coordinate."""
 
     rows = [
-        ann(
-            annotation_id=1,
-            frame_id=100,
-            video_id=1,
-            frame_number=0,
-            label_id=1,
-        ),
-        ann(
-            annotation_id=2,
-            frame_id=101,
-            video_id=1,
-            frame_number=1,
-            label_id=1,
-        ),
+        ann(annotation_id=1, frame_id=100, frame_number=0),
+        ann(annotation_id=2, frame_id=101, frame_number=1),
     ]
 
     result = sample(
@@ -406,38 +305,10 @@ def test_sampler_preserves_negative_and_unknown_annotations():
     """Selected frames retain positive, negative and unknown labels."""
 
     rows = [
-        ann(
-            annotation_id=1,
-            frame_id=100,
-            video_id=1,
-            frame_number=0,
-            label_id=1,
-            value=True,
-        ),
-        ann(
-            annotation_id=2,
-            frame_id=100,
-            video_id=1,
-            frame_number=0,
-            label_id=2,
-            value=False,
-        ),
-        ann(
-            annotation_id=3,
-            frame_id=100,
-            video_id=1,
-            frame_number=0,
-            label_id=3,
-            value=None,
-        ),
-        ann(
-            annotation_id=4,
-            frame_id=101,
-            video_id=1,
-            frame_number=1,
-            label_id=1,
-            value=True,
-        ),
+        ann(annotation_id=1, frame_id=100, frame_number=0),
+        ann(annotation_id=2, frame_id=100, frame_number=0, label_id=2, value=False),
+        ann(annotation_id=3, frame_id=100, frame_number=0, label_id=3, value=None),
+        ann(annotation_id=4, frame_id=101, frame_number=1),
     ]
 
     result = sample(
@@ -457,16 +328,7 @@ def test_sampler_preserves_negative_and_unknown_annotations():
 def test_sampler_is_deterministic():
     """Identical input and configuration produce identical output."""
 
-    rows = [
-        ann(
-            annotation_id=i,
-            frame_id=100 + i,
-            video_id=1,
-            frame_number=i,
-            label_id=1,
-        )
-        for i in range(20)
-    ]
+    rows = sequence(20, first_id=100, first_number=0)
 
     first = sample(rows)
     second = sample(rows)
@@ -477,16 +339,7 @@ def test_sampler_is_deterministic():
 def test_sampler_does_not_mutate_input():
     """Sampling does not modify the repository annotation dictionaries."""
 
-    rows = [
-        ann(
-            annotation_id=i,
-            frame_id=100 + i,
-            video_id=1,
-            frame_number=i,
-            label_id=1,
-        )
-        for i in range(10)
-    ]
+    rows = sequence(10, first_id=100, first_number=0)
 
     original = deepcopy(rows)
 
@@ -508,15 +361,7 @@ def test_sampler_handles_empty_input():
 def test_sampler_nonpositive_limit_preserves_input(limit):
     """Nonpositive limits preserve the existing no-sampling fallback."""
 
-    rows = [
-        ann(
-            annotation_id=1,
-            frame_id=100,
-            video_id=1,
-            frame_number=0,
-            label_id=1,
-        )
-    ]
+    rows = [ann(annotation_id=1, frame_id=100, frame_number=0)]
 
     assert (
         sample(
@@ -530,13 +375,7 @@ def test_sampler_nonpositive_limit_preserves_input(limit):
 def test_sampler_accepts_top_level_frame_number_fallback():
     """Legacy top-level frame coordinates remain supported."""
 
-    row = ann(
-        annotation_id=1,
-        frame_id=100,
-        video_id=1,
-        frame_number=0,
-        label_id=1,
-    )
+    row = ann(annotation_id=1, frame_id=100, frame_number=0)
 
     row["frame_number"] = row["frame"].pop("frame_number")
 

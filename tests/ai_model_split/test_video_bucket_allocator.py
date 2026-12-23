@@ -7,6 +7,7 @@ import pytest
 
 from lx_ai.ai_model_config.config import TrainingConfig
 from lx_ai.ai_model_split.video_bucket_allocator import (
+    PersistentBucketAssignmentResult,
     assign_buckets_with_persistent_video_registry,
 )
 from lx_ai.ai_model_split.video_bucket_registry import VideoBucketRegistry
@@ -103,8 +104,9 @@ class TestVideoBucketAllocator:
             "label_names": ["polyp", "blood"],
         }
 
-    def test_allocator_returns_expected_result_keys(self, tmp_path: Path) -> None:
-        # checks allocator returns all required output keys
+    def _allocate(
+        self, tmp_path: Path
+    ) -> tuple[TrainingConfig, dict[str, Any], PersistentBucketAssignmentResult]:
         config = self._config(tmp_path)
         inputs = self._basic_inputs()
 
@@ -112,6 +114,19 @@ class TestVideoBucketAllocator:
             config=config,
             **inputs,
         )
+        return config, inputs, result
+
+    @staticmethod
+    def _registry_path(config: TrainingConfig) -> Path:
+        return (
+            Path(config.training_root)
+            / "bucket_registry"
+            / "video_bucket_registry.json"
+        )
+
+    def test_allocator_returns_expected_result_keys(self, tmp_path: Path) -> None:
+        # checks allocator returns all required output keys
+        _, _, result = self._allocate(tmp_path)
 
         assert set(result.keys()) == {
             "bucket_ids_per_sample",
@@ -126,38 +141,20 @@ class TestVideoBucketAllocator:
 
     def test_allocator_assigns_one_bucket_per_sample(self, tmp_path: Path) -> None:
         # checks each input frame receives exactly one bucket id
-        config = self._config(tmp_path)
-        inputs = self._basic_inputs()
-
-        result = assign_buckets_with_persistent_video_registry(
-            config=config,
-            **inputs,
-        )
+        _, inputs, result = self._allocate(tmp_path)
 
         assert len(result["bucket_ids_per_sample"]) == len(inputs["video_ids"])
 
     def test_allocator_bucket_ids_are_inside_valid_range(self, tmp_path: Path) -> None:
         # checks all produced bucket ids are inside configured bucket range
-        config = self._config(tmp_path)
-        inputs = self._basic_inputs()
-
-        result = assign_buckets_with_persistent_video_registry(
-            config=config,
-            **inputs,
-        )
+        config, _, result = self._allocate(tmp_path)
 
         for bucket_id in result["bucket_ids_per_sample"]:
             assert 0 <= bucket_id < config.bucket_policy.num_buckets
 
     def test_allocator_keeps_same_video_in_same_bucket(self, tmp_path: Path) -> None:
         # checks all frames from same video get same bucket
-        config = self._config(tmp_path)
-        inputs = self._basic_inputs()
-
-        result = assign_buckets_with_persistent_video_registry(
-            config=config,
-            **inputs,
-        )
+        _, inputs, result = self._allocate(tmp_path)
 
         video_to_bucket: dict[int, int] = {}
 
@@ -174,13 +171,7 @@ class TestVideoBucketAllocator:
         self, tmp_path: Path
     ) -> None:
         # checks train validation and test indices cover all samples exactly once
-        config = self._config(tmp_path)
-        inputs = self._basic_inputs()
-
-        result = assign_buckets_with_persistent_video_registry(
-            config=config,
-            **inputs,
-        )
+        _, inputs, result = self._allocate(tmp_path)
 
         all_indices = (
             result["train_indices"] + result["val_indices"] + result["test_indices"]
@@ -191,13 +182,7 @@ class TestVideoBucketAllocator:
 
     def test_allocator_split_indices_match_bucket_policy(self, tmp_path: Path) -> None:
         # checks split role is created from bucket policy
-        config = self._config(tmp_path)
-        inputs = self._basic_inputs()
-
-        result = assign_buckets_with_persistent_video_registry(
-            config=config,
-            **inputs,
-        )
+        config, _, result = self._allocate(tmp_path)
 
         val_buckets = set(config.bucket_policy.validation_buckets)
         test_buckets = set(config.bucket_policy.test_buckets)
@@ -215,13 +200,7 @@ class TestVideoBucketAllocator:
 
     def test_allocator_role_sizes_match_split_lengths(self, tmp_path: Path) -> None:
         # checks role_sizes match actual train validation and test lengths
-        config = self._config(tmp_path)
-        inputs = self._basic_inputs()
-
-        result = assign_buckets_with_persistent_video_registry(
-            config=config,
-            **inputs,
-        )
+        _, _, result = self._allocate(tmp_path)
 
         assert result["role_sizes"]["train"] == len(result["train_indices"])
         assert result["role_sizes"]["val"] == len(result["val_indices"])
@@ -229,13 +208,7 @@ class TestVideoBucketAllocator:
 
     def test_allocator_bucket_sizes_match_bucket_ids(self, tmp_path: Path) -> None:
         # checks bucket_sizes counts all produced sample bucket ids
-        config = self._config(tmp_path)
-        inputs = self._basic_inputs()
-
-        result = assign_buckets_with_persistent_video_registry(
-            config=config,
-            **inputs,
-        )
+        _, _, result = self._allocate(tmp_path)
 
         assert sum(result["bucket_sizes"].values()) == len(
             result["bucket_ids_per_sample"]
@@ -265,37 +238,17 @@ class TestVideoBucketAllocator:
 
     def test_allocator_creates_registry_file(self, tmp_path: Path) -> None:
         # checks allocator saves video bucket registry on disk
-        config = self._config(tmp_path)
-        inputs = self._basic_inputs()
+        config, _, _ = self._allocate(tmp_path)
 
-        assign_buckets_with_persistent_video_registry(
-            config=config,
-            **inputs,
-        )
-
-        registry_path = (
-            Path(config.training_root)
-            / "bucket_registry"
-            / "video_bucket_registry.json"
-        )
+        registry_path = self._registry_path(config)
 
         assert registry_path.exists()
 
     def test_allocator_saved_registry_contains_all_videos(self, tmp_path: Path) -> None:
         # checks registry contains one entry per unique video
-        config = self._config(tmp_path)
-        inputs = self._basic_inputs()
+        config, inputs, _ = self._allocate(tmp_path)
 
-        assign_buckets_with_persistent_video_registry(
-            config=config,
-            **inputs,
-        )
-
-        registry_path = (
-            Path(config.training_root)
-            / "bucket_registry"
-            / "video_bucket_registry.json"
-        )
+        registry_path = self._registry_path(config)
         registry = VideoBucketRegistry.load(
             path=registry_path,
             num_buckets=config.bucket_policy.num_buckets,
@@ -310,11 +263,7 @@ class TestVideoBucketAllocator:
     ) -> None:
         # checks existing video keeps its old bucket assignment
         config = self._config(tmp_path)
-        registry_path = (
-            Path(config.training_root)
-            / "bucket_registry"
-            / "video_bucket_registry.json"
-        )
+        registry_path = self._registry_path(config)
 
         registry = VideoBucketRegistry.load(
             path=registry_path,
@@ -383,11 +332,7 @@ class TestVideoBucketAllocator:
         # checks allocator refuses registry created with different num_buckets
         config = self._config(tmp_path)
 
-        registry_path = (
-            Path(config.training_root)
-            / "bucket_registry"
-            / "video_bucket_registry.json"
-        )
+        registry_path = self._registry_path(config)
 
         registry = VideoBucketRegistry.load(path=registry_path, num_buckets=4)
         registry.set("video:100", 1)
@@ -444,13 +389,7 @@ class TestVideoBucketAllocator:
         self, tmp_path: Path
     ) -> None:
         # checks diagnostics include video grouping summary
-        config = self._config(tmp_path)
-        inputs = self._basic_inputs()
-
-        result = assign_buckets_with_persistent_video_registry(
-            config=config,
-            **inputs,
-        )
+        _, _, result = self._allocate(tmp_path)
 
         grouping = result["diagnostics"]["video_grouping"]
 
@@ -463,13 +402,7 @@ class TestVideoBucketAllocator:
         tmp_path: Path,
     ) -> None:
         # checks diagnostics include final video bucket assignments
-        config = self._config(tmp_path)
-        inputs = self._basic_inputs()
-
-        result = assign_buckets_with_persistent_video_registry(
-            config=config,
-            **inputs,
-        )
+        _, _, result = self._allocate(tmp_path)
 
         final_assignments = result["diagnostics"]["final_assignments"]
 
@@ -485,13 +418,7 @@ class TestVideoBucketAllocator:
         tmp_path: Path,
     ) -> None:
         # checks diagnostics include one bucket balance row per bucket
-        config = self._config(tmp_path)
-        inputs = self._basic_inputs()
-
-        result = assign_buckets_with_persistent_video_registry(
-            config=config,
-            **inputs,
-        )
+        config, _, result = self._allocate(tmp_path)
 
         bucket_balance = result["diagnostics"]["bucket_balance"]
 

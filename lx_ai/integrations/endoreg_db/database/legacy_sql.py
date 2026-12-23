@@ -21,32 +21,6 @@ def _first_env(*names: str, default: Optional[str] = None) -> Optional[str]:
     return default
 
 
-'''def _get_password() -> str:
-    """
-    Password resolution order:
-    1. DEV_DB_PASSWORD
-    2. DJANGO_DB_PASSWORD
-    3. DEV_DB_PASSWORD_FILE
-    4. DJANGO_DB_PASSWORD_FILE
-
-    This keeps local override support while remaining compatible with service.
-    """
-    pw = _first_env("DEV_DB_PASSWORD", "DJANGO_DB_PASSWORD")
-    if pw is not None:
-        return pw
-
-    pw_file = _first_env("DEV_DB_PASSWORD_FILE", "DJANGO_DB_PASSWORD_FILE")
-    if pw_file is not None:
-        with open(pw_file, "r", encoding="utf-8") as f:
-            return f.read().strip()
-
-    raise RuntimeError(
-        "No database password provided. Set one of: "
-        "DEV_DB_PASSWORD, DJANGO_DB_PASSWORD, "
-        "DEV_DB_PASSWORD_FILE, or DJANGO_DB_PASSWORD_FILE."
-    )'''
-
-
 def _get_password() -> str:
     """
     Resolve DB password safely for both local and service.

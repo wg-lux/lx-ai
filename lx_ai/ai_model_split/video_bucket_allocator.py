@@ -8,14 +8,6 @@ from typing import Any, Dict, List, Optional, Sequence, TypedDict
 
 from lx_ai.ai_model_config.config import TrainingConfig
 from lx_ai.ai_model_split.video_bucket_registry import VideoBucketRegistry
-from lx_ai.utils.logging_utils import (
-    decision_section,
-    decision_subsection,
-    kv,
-    soft_line,
-    subsection,
-    table_header,
-)
 
 
 @dataclass(frozen=True)
@@ -190,248 +182,6 @@ def _copy_stats(stats: BucketStats) -> BucketStats:
     )
 
 
-def _print_video_grouping_summary(
-    *,
-    videos: Sequence[VideoSummary],
-    num_labels: int,
-    label_names: Sequence[str] | None = None,
-) -> None:
-    subsection("VIDEO GROUPING SUMMARY")
-
-    total_videos = len(videos)
-    total_frames = sum(v.frame_count for v in videos)
-
-    dataset_to_videos: Dict[int, int] = {}
-    dataset_to_frames: Dict[int, int] = {}
-
-    for v in videos:
-        for ds_id, cnt in v.dataset_frame_counts.items():
-            dataset_to_frames[ds_id] = dataset_to_frames.get(ds_id, 0) + int(cnt)
-            dataset_to_videos[ds_id] = dataset_to_videos.get(ds_id, 0) + 1
-
-    print(f"  Total videos    : {total_videos}")
-    print(f"  Total frames    : {total_frames}")
-    print(f"  Total datasets  : {len(dataset_to_frames)}")
-
-    if dataset_to_frames:
-        print()
-        table_header("Dataset", "Videos", "Frames")
-        for ds_id in sorted(dataset_to_frames.keys()):
-            print(
-                f"{ds_id:<12}"
-                f"{dataset_to_videos.get(ds_id, 0):<12}"
-                f"{dataset_to_frames[ds_id]:<12}"
-            )
-
-    print()
-    table_header("Video", "Frames", "Datasets")
-    for v in videos:
-        datasets_str = ",".join(str(x) for x in sorted(v.dataset_frame_counts.keys()))
-        print(f"{v.video_id:<12}{v.frame_count:<12}{datasets_str}")
-
-    print()
-    subsection("PER-VIDEO LABEL SUPPORT")
-    for v in videos:
-        print(f"  Video {v.video_id} ({v.video_key})")
-        table_header("LabelIdx", "LabelName", "Pos", "Neg", "Known", "Unknown")
-        for j in range(num_labels):
-            label_name = (
-                label_names[j]
-                if label_names is not None and j < len(label_names)
-                else f"label_{j}"
-            )
-            print(
-                f"{j:<12}"
-                f"{label_name:<20}"
-                f"{v.pos_counts[j]:<12}"
-                f"{v.neg_counts[j]:<12}"
-                f"{v.known_counts[j]:<12}"
-                f"{v.unknown_counts[j]:<12}"
-            )
-        print("-" * 80)
-
-
-def _print_allocator_condition(condition: str) -> None:
-    subsection("BUCKET ALLOCATION MODE")
-    if condition == "closed_world":
-        print("  Condition : CLOSED WORLD")
-        print("  Meaning   : unknown labels are treated as negatives")
-        print("  Scoring   : positives + negatives + frames + dataset spread")
-    elif condition == "partial_with_negatives":
-        print("  Condition : PARTIAL LABELS WITH TRUE NEGATIVES")
-        print(
-            "  Meaning   : unknown labels are ignored; true positives and true negatives are both used"
-        )
-        print(
-            "  Scoring   : positives + negatives + known support + frames + dataset spread"
-        )
-    elif condition == "positives_only":
-        print("  Condition : POSITIVES ONLY")
-        print("  Meaning   : unknown labels are ignored; no known negatives available")
-        print("  Scoring   : positives + frames + dataset spread")
-    else:
-        print(f"  Condition : {condition}")
-
-
-def _print_registry_summary(
-    *,
-    registry_path: Path,
-    old_videos: Sequence[VideoSummary],
-    new_videos: Sequence[VideoSummary],
-    assigned_bucket_by_video: Dict[str, int],
-) -> None:
-    subsection("VIDEO BUCKET REGISTRY SUMMARY")
-    print(f"  Registry path         : {registry_path}")
-    print(f"  Existing videos       : {len(old_videos)}")
-    print(f"  New videos to assign  : {len(new_videos)}")
-
-    if old_videos:
-        print()
-        table_header("Video", "Bucket", "Frames")
-        for v in old_videos:
-            b = assigned_bucket_by_video[v.video_key]
-            print(f"{v.video_id:<12}{b:<12}{v.frame_count:<12}")
-
-
-def _print_final_video_bucket_assignments(
-    *,
-    videos: Sequence[VideoSummary],
-    assigned_bucket_by_video: Dict[str, int],
-) -> None:
-    subsection("FINAL VIDEO -> BUCKET ASSIGNMENTS")
-    table_header("Video", "Bucket", "Frames", "Datasets")
-
-    for v in videos:
-        bucket = assigned_bucket_by_video[v.video_key]
-        datasets_str = ",".join(str(x) for x in sorted(v.dataset_frame_counts.keys()))
-        print(f"{v.video_id:<12}{bucket:<12}{v.frame_count:<12}{datasets_str}")
-
-
-def _print_candidate_scores(
-    *,
-    video: VideoSummary,
-    candidate_scores: Sequence[tuple[float, int]],
-) -> None:
-    subsection(f"NEW VIDEO ASSIGNMENT: video_id={video.video_id}")
-    print(f"  Video key     : {video.video_key}")
-    print(f"  Frame count   : {video.frame_count}")
-
-    print()
-    table_header("Bucket", "Score")
-    for score, bucket_id in sorted(candidate_scores, key=lambda x: (x[1], x[0])):
-        print(f"{bucket_id:<12}{score:<12.8f}")
-
-    best_score, best_bucket = sorted(candidate_scores, key=lambda x: (x[0], x[1]))[0]
-    print()
-    print(f"  Selected bucket : {best_bucket}")
-    print(f"  Selected score  : {best_score:.8f}")
-
-
-def _print_new_video_decision_process(
-    *,
-    video: VideoSummary,
-    condition: str,
-    candidate_breakdowns: Sequence[CandidateScoreBreakdown],
-    label_names: Sequence[str] | None = None,
-) -> None:
-    decision_section("NEW VIDEO BUCKET DECISION")
-
-    datasets_str = ",".join(str(x) for x in sorted(video.dataset_frame_counts.keys()))
-    kv("Video ID", video.video_id)
-    kv("Video key", video.video_key)
-    kv("Frames", video.frame_count)
-    kv("Datasets", datasets_str)
-    kv("Mode", condition)
-
-    decision_subsection("Label support for this video")
-    table_header("LabelIdx", "LabelName", "Pos", "Neg", "Known", "Unknown")
-    for j in range(len(video.pos_counts)):
-        label_name = (
-            label_names[j]
-            if label_names is not None and j < len(label_names)
-            else f"label_{j}"
-        )
-        print(
-            f"{j:<12}"
-            f"{label_name:<20}"
-            f"{video.pos_counts[j]:<12}"
-            f"{video.neg_counts[j]:<12}"
-            f"{video.known_counts[j]:<12}"
-            f"{video.unknown_counts[j]:<12}"
-        )
-
-    decision_subsection("Candidate bucket scores")
-    table_header(
-        "Bucket",
-        "Total",
-        "Frames",
-        "Videos",
-        "Pos",
-        "Neg",
-        "Known",
-        "Dataset",
-    )
-    for row in sorted(candidate_breakdowns, key=lambda x: x["bucket_id"]):
-        print(
-            f"{row['bucket_id']:<12}"
-            f"{row['total_score']:<12.6f}"
-            f"{row['frame_score']:<12.6f}"
-            f"{row['video_score']:<12.6f}"
-            f"{row['pos_score']:<12.6f}"
-            f"{row['neg_score']:<12.6f}"
-            f"{row['known_score']:<12.6f}"
-            f"{row['dataset_score']:<12.6f}"
-        )
-
-    best = sorted(
-        candidate_breakdowns, key=lambda x: (x["total_score"], x["bucket_id"])
-    )[0]
-
-    decision_subsection("Decision")
-    kv("Selected bucket", best["bucket_id"])
-    kv("Winning score", f"{best['total_score']:.6f}")
-    kv(
-        "Reason",
-        "Minimum total score after simulating this video in every bucket",
-    )
-    soft_line()
-
-
-def _print_bucket_balance_summary(
-    *,
-    bucket_stats: Sequence[BucketStats],
-    label_names: Sequence[str] | None = None,
-) -> None:
-    subsection("BUCKET BALANCE SUMMARY")
-
-    table_header("Bucket", "Frames", "Videos")
-    for idx, st in enumerate(bucket_stats):
-        print(f"{idx:<12}{st.frames:<12}{st.videos:<12}")
-
-    if not bucket_stats:
-        return
-
-    num_labels = len(bucket_stats[0].pos_counts)
-
-    for j in range(num_labels):
-        print()
-        label_name = (
-            label_names[j]
-            if label_names is not None and j < len(label_names)
-            else f"label_{j}"
-        )
-        subsection(f"BUCKET LABEL BALANCE - label_index={j} ({label_name})")
-        table_header("Bucket", "LabelName", "Pos", "Neg", "Known")
-        for idx, st in enumerate(bucket_stats):
-            print(
-                f"{idx:<12}"
-                f"{label_name:<20}"
-                f"{st.pos_counts[j]:<12}"
-                f"{st.neg_counts[j]:<12}"
-                f"{st.known_counts[j]:<12}"
-            )
-
-
 def _label_weights_from_positive_totals(total_pos: Sequence[int]) -> List[float]:
     import math
 
@@ -463,27 +213,13 @@ def _compute_score_for_candidate_bucket(
     target_frames = float(total_frames_all_videos) / float(num_buckets)
     target_videos = float(total_videos_all_videos) / float(num_buckets)
 
+    w_frame, w_video, w_dataset = 3.0, 0.5, 1.5
     if condition == "closed_world":
-        w_frame = 3.0
-        w_video = 0.5
-        w_pos = 4.0
-        w_neg = 2.5
-        w_known = 0.5
-        w_dataset = 1.5
+        w_pos, w_neg, w_known = 4.0, 2.5, 0.5
     elif condition == "partial_with_negatives":
-        w_frame = 3.0
-        w_video = 0.5
-        w_pos = 4.0
-        w_neg = 3.5
-        w_known = 1.5
-        w_dataset = 1.5
+        w_pos, w_neg, w_known = 4.0, 3.5, 1.5
     elif condition == "positives_only":
-        w_frame = 3.0
-        w_video = 0.5
-        w_pos = 5.0
-        w_neg = 0.0
-        w_known = 0.5
-        w_dataset = 1.5
+        w_pos, w_neg, w_known = 5.0, 0.0, 0.5
     else:
         raise ValueError(f"Unknown condition={condition!r}")
 
@@ -644,12 +380,6 @@ def assign_buckets_with_persistent_video_registry(
     )
     num_labels = len(all_videos[0].pos_counts)
 
-    """_print_video_grouping_summary(
-        videos=all_videos,
-        num_labels=num_labels,
-        label_names=label_names,
-    )"""
-
     total_frames_all = sum(v.frame_count for v in all_videos)
     total_videos_all = len(all_videos)
     total_pos_all = [0] * num_labels
@@ -667,14 +397,12 @@ def assign_buckets_with_persistent_video_registry(
         all_video_summaries=all_videos,
     )
 
-    # _print_allocator_condition(condition)
-
     diagnostics: Dict[str, Any] = {
         "condition": condition,
         "registry_path": str(registry_path),
         "video_grouping": {
-            "total_videos": len(all_videos),
-            "total_frames": sum(v.frame_count for v in all_videos),
+            "total_videos": total_videos_all,
+            "total_frames": total_frames_all,
             "total_datasets": len(
                 {ds_id for v in all_videos for ds_id in v.dataset_frame_counts.keys()}
             ),
@@ -682,8 +410,6 @@ def assign_buckets_with_persistent_video_registry(
         "existing_videos": [],
         "new_videos": [],
         "new_video_decisions": [],
-        "final_assignments": [],
-        "bucket_balance": [],
     }
 
     bucket_stats = _init_bucket_stats(num_buckets=num_buckets, num_labels=num_labels)
@@ -700,37 +426,30 @@ def assign_buckets_with_persistent_video_registry(
             assigned_bucket_by_video[v.video_key] = int(existing)
             old_videos.append(v)
 
-    diagnostics["existing_videos"] = [
-        {
+    def assignment(v: VideoSummary) -> Dict[str, Any]:
+        return {
             "video_id": v.video_id,
             "video_key": v.video_key,
             "frames": v.frame_count,
             "bucket": assigned_bucket_by_video[v.video_key],
-            "datasets": sorted(v.dataset_frame_counts.keys()),
+            "datasets": sorted(v.dataset_frame_counts),
         }
-        for v in old_videos
-    ]
 
-    diagnostics["new_videos"] = [
-        {
+    def new_video_details(v: VideoSummary, *, decision: bool = False) -> Dict[str, Any]:
+        return {
             "video_id": v.video_id,
             "video_key": v.video_key,
             "frames": v.frame_count,
-            "datasets": sorted(v.dataset_frame_counts.keys()),
+            "datasets": sorted(v.dataset_frame_counts),
+            **({"condition": condition} if decision else {}),
             "pos_counts": list(v.pos_counts),
             "neg_counts": list(v.neg_counts),
             "known_counts": list(v.known_counts),
             "unknown_counts": list(v.unknown_counts),
         }
-        for v in new_videos
-    ]
 
-    """_print_registry_summary(
-        registry_path=registry_path,
-        old_videos=old_videos,
-        new_videos=new_videos,
-        assigned_bucket_by_video=assigned_bucket_by_video,
-    )"""
+    diagnostics["existing_videos"] = [assignment(v) for v in old_videos]
+    diagnostics["new_videos"] = [new_video_details(v) for v in new_videos]
 
     # Seed bucket stats with already-frozen assignments
     for v in old_videos:
@@ -750,38 +469,6 @@ def assign_buckets_with_persistent_video_registry(
         ),
     )
 
-    #
-    """for v in new_videos_sorted:
-        candidate_scores: List[tuple[float, int]] = []
-        for b in range(num_buckets):
-            s = _compute_score_for_candidate_bucket(
-                candidate_bucket_id=b,
-                candidate_video=v,
-                current_bucket_stats=bucket_stats,
-                total_frames_all_videos=total_frames_all,
-                total_videos_all_videos=total_videos_all,
-                total_pos_all_videos=total_pos_all,
-                total_neg_all_videos=total_neg_all,
-                total_known_all_videos=total_known_all,
-                condition=condition,
-            )
-            candidate_scores.append((s, b))
-
-
-
-        _print_candidate_scores(
-            video=v,
-            candidate_scores=candidate_scores,
-        )
-
-        candidate_scores.sort(key=lambda x: (x[0], x[1]))
-        best_bucket = int(candidate_scores[0][1])
-
-        assigned_bucket_by_video[v.video_key] = best_bucket
-        registry.set(v.video_key, best_bucket)
-        _add_video_to_bucket_stats(bucket_stats[best_bucket], v)"""
-    #
-
     for v in new_videos_sorted:
         candidate_breakdowns: List[CandidateScoreBreakdown] = []
         for b in range(num_buckets):
@@ -798,24 +485,9 @@ def assign_buckets_with_persistent_video_registry(
             )
             candidate_breakdowns.append(breakdown)
 
-        """_print_new_video_decision_process(
-            video=v,
-            condition=condition,
-            candidate_breakdowns=candidate_breakdowns,
-            label_names=label_names,
-        )"""
-
         diagnostics["new_video_decisions"].append(
             {
-                "video_id": v.video_id,
-                "video_key": v.video_key,
-                "frames": v.frame_count,
-                "datasets": sorted(v.dataset_frame_counts.keys()),
-                "condition": condition,
-                "pos_counts": list(v.pos_counts),
-                "neg_counts": list(v.neg_counts),
-                "known_counts": list(v.known_counts),
-                "unknown_counts": list(v.unknown_counts),
+                **new_video_details(v, decision=True),
                 "candidate_breakdowns": candidate_breakdowns,
             }
         )
@@ -831,16 +503,7 @@ def assign_buckets_with_persistent_video_registry(
 
     registry.save()
 
-    diagnostics["final_assignments"] = [
-        {
-            "video_id": v.video_id,
-            "video_key": v.video_key,
-            "frames": v.frame_count,
-            "bucket": assigned_bucket_by_video[v.video_key],
-            "datasets": sorted(v.dataset_frame_counts.keys()),
-        }
-        for v in all_videos
-    ]
+    diagnostics["final_assignments"] = [assignment(v) for v in all_videos]
 
     diagnostics["bucket_balance"] = [
         {
@@ -853,16 +516,6 @@ def assign_buckets_with_persistent_video_registry(
         }
         for idx, st in enumerate(bucket_stats)
     ]
-
-    """_print_final_video_bucket_assignments(
-        videos=all_videos,
-        assigned_bucket_by_video=assigned_bucket_by_video,
-    )"""
-
-    """_print_bucket_balance_summary(
-        bucket_stats=bucket_stats,
-        label_names=label_names,
-    )"""
 
     bucket_ids_per_sample: List[int] = []
     bucket_map: Dict[str, int] = dict(sorted(assigned_bucket_by_video.items()))

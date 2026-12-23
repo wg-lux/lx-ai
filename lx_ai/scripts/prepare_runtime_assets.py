@@ -15,17 +15,6 @@ REQUIRED_ASSETS = [
     },
 ]
 
-# TODO commenting it as currently , prvt link to download checkpoint provided, need to update with actual url in .env and luxnix lx-ai-local
-"""def _download(url: str, target: Path) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_suffix(target.suffix + ".tmp")
-
-    print(f"[DOWNLOAD] {url}")
-    print(f"[TARGET]   {target}")
-
-    urllib.request.urlretrieve(url, tmp)
-    tmp.replace(target)"""
-
 
 def _download(url: str, target: Path) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -37,7 +26,6 @@ def _download(url: str, target: Path) -> None:
     if "drive.google.com" in url:
         import gdown
 
-        # gdown.download(url=url, output=str(tmp), quiet=False, fuzzy=True)
         gdown.download(url, str(tmp), quiet=False)
     else:
         urllib.request.urlretrieve(url, tmp)

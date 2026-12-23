@@ -80,6 +80,35 @@ class ImageMultilabelDatasetDataDict(TypedDict):
     annotators_per_frame: List[List[Any]]
 
 
+def validate_label_rows(
+    label_vectors: List[List[Optional[int]]], label_masks: List[List[int]]
+) -> None:
+    """Check widths and binary values for aligned, non-empty training rows."""
+    c = len(label_vectors[0])
+    if c == 0:
+        raise ValueError("label_vectors must have at least one label column (C>0)")
+
+    for i, (vec, mask) in enumerate(zip(label_vectors, label_masks)):
+        if len(vec) != c:
+            raise ValueError(
+                f"label_vectors[{i}] length mismatch: expected {c}, got {len(vec)}"
+            )
+        if len(mask) != c:
+            raise ValueError(
+                f"label_masks[{i}] length mismatch: expected {c}, got {len(mask)}"
+            )
+
+        for j, m in enumerate(mask):
+            if m not in (0, 1):
+                raise ValueError(f"label_masks[{i}][{j}] must be 0|1, got {m!r}")
+
+        for j, x in enumerate(vec):
+            if x is None:
+                continue
+            if x not in (0, 1):
+                raise ValueError(f"label_vectors[{i}][{j}] must be 0|1|None, got {x!r}")
+
+
 class ImageMultilabelDataset(AppBaseModel):
     """
     Validated in-memory representation of an image multi-label training dataset.
@@ -150,50 +179,17 @@ class ImageMultilabelDataset(AppBaseModel):
                 f"Got image_paths={n}, frame_ids={len(self.frame_ids)}, old_examination_ids={len(self.old_examination_ids)}"
             )
 
-        if len(self.dataset_ids_per_frame) != n:
-            raise ValueError(
-                f"dataset_ids_per_frame must align with samples. "
-                f"Got {len(self.dataset_ids_per_frame)} vs samples={n}"
-            )
-
-        if len(self.video_ids) != n:
-            raise ValueError(
-                f"video_ids must align with samples. "
-                f"Got {len(self.video_ids)} vs samples={n}"
-            )
-
-        if len(self.annotators_per_frame) != n:
-            raise ValueError(
-                f"annotators_per_frame must align with samples. "
-                f"Got {len(self.annotators_per_frame)} vs samples={n}"
-            )
-
-        c = len(self.label_vectors[0])
-        if c == 0:
-            raise ValueError("label_vectors must have at least one label column (C>0)")
-
-        for i, (vec, mask) in enumerate(zip(self.label_vectors, self.label_masks)):
-            if len(vec) != c:
+        for name, rows in (
+            ("dataset_ids_per_frame", self.dataset_ids_per_frame),
+            ("video_ids", self.video_ids),
+            ("annotators_per_frame", self.annotators_per_frame),
+        ):
+            if len(rows) != n:
                 raise ValueError(
-                    f"label_vectors[{i}] length mismatch: expected {c}, got {len(vec)}"
-                )
-            if len(mask) != c:
-                raise ValueError(
-                    f"label_masks[{i}] length mismatch: expected {c}, got {len(mask)}"
+                    f"{name} must align with samples. Got {len(rows)} vs samples={n}"
                 )
 
-            for j, m in enumerate(mask):
-                if m not in (0, 1):
-                    raise ValueError(f"label_masks[{i}][{j}] must be 0|1, got {m!r}")
-
-            for j, x in enumerate(vec):
-                if x is None:
-                    continue
-                if x not in (0, 1):
-                    raise ValueError(
-                        f"label_vectors[{i}][{j}] must be 0|1|None, got {x!r}"
-                    )
-
+        validate_label_rows(self.label_vectors, self.label_masks)
         return self
 
     # ----------------------------
@@ -434,7 +430,7 @@ def build_image_multilabel_dataset(
     if num_labels == 0:
         raise ValueError("LabelSet has no labels (num_labels == 0).")
 
-        # ------------------------------------------------------------
+    # ------------------------------------------------------------
     # DROP LABELS WITH ZERO POSITIVE SAMPLES (MATCH endoreg-db)
     # ------------------------------------------------------------
     label_pos_counts: Dict[int, int] = defaultdict(int)
@@ -454,29 +450,20 @@ def build_image_multilabel_dataset(
         raise ValueError("No labels with positive samples remain after filtering.")
 
     # Build label -> column index mapping
-    label_index: Dict[int, int] = {}
-    for idx, lbl in enumerate(labels_in_order):
-        label_index[_label_key(lbl)] = idx
+    label_index = {_label_key(lbl): i for i, lbl in enumerate(labels_in_order)}
 
     # Group annotations by frame.id (stable first-seen frame ordering)
     anns_by_frame: Dict[int, List[Any]] = defaultdict(list)
-    frames_order: List[int] = []
-
-    labels_seen: set[int] = set()
 
     for ann in annotations:
         lbl = _get(ann, "label", None)
         if lbl is not None:
-            labels_seen.add(_label_key(lbl))
+            _label_key(lbl)  # Reject labels without usable IDs, even if filtered.
         frame = _get(ann, "frame", None)
         frame_id_any = _get(frame, "id", None)
         if not isinstance(frame_id_any, int):
             raise ValueError("Each annotation must have frame.id as int.")
-        frame_id = frame_id_any
-
-        if frame_id not in anns_by_frame:
-            frames_order.append(frame_id)
-        anns_by_frame[frame_id].append(ann)
+        anns_by_frame[frame_id_any].append(ann)
 
     # Build dataset arrays (NOTE: image_paths are Paths here, not str => type-safe)
     image_paths: List[Path] = []
@@ -489,30 +476,13 @@ def build_image_multilabel_dataset(
     video_ids: List[int] = []
     annotators_per_frame: List[List[Any]] = []
 
-    # Optional cache: frame_by_id
-    frame_by_id: Dict[int, Any] = {}
-
-    for frame_id in frames_order:
-        frame_annotations = anns_by_frame[frame_id]
-
-        frame = frame_by_id.get(frame_id)
-        if frame is None:
-            frame = _get(frame_annotations[0], "frame")
-            frame_by_id[frame_id] = frame
-
+    for frame_id, frame_annotations in anns_by_frame.items():
+        frame = _get(frame_annotations[0], "frame")
         frame_ids.append(frame_id)
         old_examination_ids.append(
             cast(Optional[int], _get(frame, "old_examination_id", None))
         )
 
-        """file_path_raw = _require(frame, "file_path")
-        file_path = Path(str(file_path_raw)).expanduser().resolve()
-        image_paths.append(file_path)"""
-
-        # As currenlty, dataset has restricted frame_dir, which is not accessible as a local user for this service user is required, for verification we commented
-        # liine 456 to 470 and in place of this added new logic that change sthe path to /home/admin/dev/lx-ai/data/frames_mirror/<hash>/frame_x.jpg and generated placeholder image at
-        # lx_ai/scripts/materialize_missing_frames_remap.py, to set this before running script run export restricted path and then local path like export FRAME_PATH_REMAP_TARGET="/home/admin/dev/lx-ai/data/frames_mirror".
-        # How to go back to the real paths: Just unset the variables: unset FRAME_PATH_REMAP_SOURCE and unset FRAME_PATH_REMAP_TARGET
         file_path = _resolve_training_frame_path(frame)
         image_paths.append(file_path)
 
@@ -525,62 +495,10 @@ def build_image_multilabel_dataset(
                 "FRAME_PATH_REMAP_SOURCE and FRAME_PATH_REMAP_TARGET."
             )
 
-        """frame_dir = _require(frame, "file_path")
-        relative_path = _require(frame, "relative_path")
-
-        file_path = (
-            Path(str(frame_dir))
-                 / Path(str(relative_path))
-            )
-
-        file_path = file_path.expanduser().resolve()
-        image_paths.append(file_path)
-
-
-        if not file_path.is_file():
-            raise FileNotFoundError(f"Image file not found: {file_path}"
-                                    f"(frame_dir={frame_dir}, relative_path={relative_path})")"""
-
-        """
-        frame_dir = _require(frame, "file_path")
-        relative_path = _require(frame, "relative_path")
-
-        raw_frame_dir = Path(str(frame_dir))
-        rel_path = Path(str(relative_path))
-
-        if not str(frame_dir).strip():
-            raise ValueError(f"Empty frame directory for frame_id={frame_id}")
-
-        if not str(relative_path).strip():
-            raise ValueError(f"Empty relative_path for frame_id={frame_id}")
-
-        remap_source = os.getenv("FRAME_PATH_REMAP_SOURCE", "").strip()
-        remap_target = os.getenv("FRAME_PATH_REMAP_TARGET", "").strip()
-
-        if remap_source and remap_target:
-            raw_frame_dir_str = str(raw_frame_dir)
-
-            if raw_frame_dir_str.startswith(remap_source):
-                raw_frame_dir = Path(
-                    raw_frame_dir_str.replace(remap_source, remap_target, 1)
-                )
-
-        file_path = (raw_frame_dir / rel_path).expanduser().resolve()
-        image_paths.append(file_path)
-
-        if not file_path.is_file():
-            raise FileNotFoundError(
-                f"Image file not found: {file_path}. "
-                f"Original frame_dir={frame_dir}, relative_path={relative_path}. "
-                "If running locally with production frame paths, set "
-                "FRAME_PATH_REMAP_SOURCE and FRAME_PATH_REMAP_TARGET."
-            )
-            """
-
-        vec: List[Optional[int]] = [None] * num_labels
-
-        # Initialize as UNKNOWN (same as endoreg-db)
-        vec: List[Optional[int]] = [None] * num_labels
+        # Unknown labels remain masked unless the dataset uses closed-world semantics.
+        vec: List[Optional[int]] = [
+            0 if treat_unlabeled_as_negative else None
+        ] * num_labels
 
         # Fill from annotations on THIS frame
         for ann in frame_annotations:
@@ -614,32 +532,8 @@ def build_image_multilabel_dataset(
             key=lambda x: str(x),
         )
         annotators_per_frame.append(list(annotators_seen))
-        # Optional closed-world assumption (ONLY per-frame)
-        if treat_unlabeled_as_negative:
-            for j in range(num_labels):
-                if vec[j] is None:
-                    vec[j] = 0
-
-        mask = [1 if v is not None else 0 for v in vec]
-
-        for ann in frame_annotations:
-            lbl = _get(ann, "label", None)
-            if lbl is None:
-                continue
-
-            idx = label_index.get(_label_key(lbl))
-            if idx is None:
-                # Label not part of chosen labelset order
-                continue
-
-            value_raw = _require(ann, "value")
-            value = bool(value_raw)
-            vec[idx] = 1 if value else 0
-
-        mask: List[int] = [0 if v is None else 1 for v in vec]
-
         label_vectors.append(vec)
-        label_masks.append(mask)
+        label_masks.append([int(v is not None) for v in vec])
 
     ds = ImageMultilabelDataset(
         image_paths=image_paths,  # Paths -> validated and type-safe

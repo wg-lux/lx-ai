@@ -76,12 +76,6 @@ BASE_DIR = REPO_ROOT
 _settings_module = os.getenv("DJANGO_SETTINGS_MODULE", "")
 _is_dev_settings = _settings_module.endswith("settings_dev")
 
-"""if not _is_dev_settings:
-    _env_path = BASE_DIR / ".env.systemd"
-else:
-    _env_path = BASE_DIR / ".env"
-
-config = load_config(env_file=_env_path if _env_path.exists() else None)"""
 config = load_config()
 
 DEBUG = config.debug

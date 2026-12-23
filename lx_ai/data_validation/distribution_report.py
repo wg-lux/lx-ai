@@ -234,19 +234,10 @@ def _exam_summary(
         key = f"exam:{eid}" if eid is not None else f"frame:{i}"
         counts[key] = counts.get(key, 0) + 1
 
-    if not counts:
-        return {
-            "split_name": split_name,
-            "unique_exams": 0,
-            "frames": 0,
-            "mean_frames_per_exam": 0.0,
-            "max_frames_per_exam": 0,
-        }
-
-    total_frames = int(len(indices))
-    unique_exams = int(len(counts))
-    mean_frames = float(total_frames / max(unique_exams, 1))
-    max_frames = int(max(counts.values()))
+    total_frames = len(indices)
+    unique_exams = len(counts)
+    mean_frames = total_frames / max(unique_exams, 1)
+    max_frames = max(counts.values(), default=0)
 
     return {
         "split_name": split_name,
@@ -280,27 +271,18 @@ def write_data_validation_report(
     """
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    train_sum = _compute_split_label_stats(
-        label_vectors=label_vectors,
-        label_masks=label_masks,
-        labels_any=labels_any,
-        indices=train_indices,
-        split_name="train",
-    )
-    val_sum = _compute_split_label_stats(
-        label_vectors=label_vectors,
-        label_masks=label_masks,
-        labels_any=labels_any,
-        indices=val_indices,
-        split_name="val",
-    )
-    test_sum = _compute_split_label_stats(
-        label_vectors=label_vectors,
-        label_masks=label_masks,
-        labels_any=labels_any,
-        indices=test_indices,
-        split_name="test",
-    )
+    splits = (("train", train_indices), ("val", val_indices), ("test", test_indices))
+    summaries = [
+        _compute_split_label_stats(
+            label_vectors=label_vectors,
+            label_masks=label_masks,
+            labels_any=labels_any,
+            indices=indices,
+            split_name=name,
+        )
+        for name, indices in splits
+    ]
+    train_sum, val_sum, test_sum = summaries
 
     sim_tv = _split_similarity_from_pos_rates(train_sum, val_sum)
     sim_tt = _split_similarity_from_pos_rates(train_sum, test_sum)
@@ -315,25 +297,20 @@ def write_data_validation_report(
         }
     ]
 
-    exam_train = _exam_summary(
-        old_examination_ids=old_examination_ids,
-        indices=train_indices,
-        split_name="train",
-    )
-    exam_val = _exam_summary(
-        old_examination_ids=old_examination_ids, indices=val_indices, split_name="val"
-    )
-    exam_test = _exam_summary(
-        old_examination_ids=old_examination_ids, indices=test_indices, split_name="test"
-    )
+    exams = [
+        _exam_summary(
+            old_examination_ids=old_examination_ids, indices=indices, split_name=name
+        )
+        for name, indices in splits
+    ]
 
     report: DataValidationReport = {
         "version": "1.0",
         "dataset_uuid": dataset_uuid,
         "num_labels": int(len(labels_any)),
-        "splits": [train_sum, val_sum, test_sum],
+        "splits": summaries,
         "label_distribution_similarity": comparisons,
-        "examinations": [exam_train, exam_val, exam_test],
+        "examinations": exams,
     }
 
     # --- write JSON ---
@@ -343,9 +320,9 @@ def write_data_validation_report(
     # --- write label CSV (one row per label per split) ---
     label_csv = out_dir / "label_stats.csv"
     with label_csv.open("w", newline="", encoding="utf-8") as f:
-        w = csv.writer(f)
-        w.writerow(
-            [
+        writer = csv.DictWriter(
+            f,
+            fieldnames=[
                 "split",
                 "label_index",
                 "label_id",
@@ -356,24 +333,12 @@ def write_data_validation_report(
                 "unknown",
                 "pos_rate",
                 "imbalance_ratio",
-            ]
+            ],
         )
-        for split_sum in (train_sum, val_sum, test_sum):
-            for ls in split_sum["labels"]:
-                w.writerow(
-                    [
-                        split_sum["split_name"],
-                        ls["label_index"],
-                        ls["label_id"],
-                        ls["label_name"],
-                        ls["positives"],
-                        ls["negatives"],
-                        ls["known"],
-                        ls["unknown"],
-                        ls["pos_rate"],
-                        ls["imbalance_ratio"],
-                    ]
-                )
+        writer.writeheader()
+        for summary in summaries:
+            for label in summary["labels"]:
+                writer.writerow({"split": summary["split_name"], **label})
 
     # --- write exam CSV ---
     exam_csv = out_dir / "exam_stats.csv"
@@ -388,7 +353,7 @@ def write_data_validation_report(
                 "max_frames_per_exam",
             ]
         )
-        for es in (exam_train, exam_val, exam_test):
+        for es in exams:
             w.writerow(
                 [
                     es["split_name"],

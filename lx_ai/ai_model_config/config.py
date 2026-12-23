@@ -16,7 +16,6 @@ from pydantic import (
 from lx_ai.ai_model_split.bucket_splitter import BucketSplitPolicy
 
 from lx_dtypes.models.base.app_base_model.pydantic.AppBaseModel import AppBaseModel
-# from pydantic import BaseModel
 
 
 # -----------------------------------------------------------------------------
@@ -171,11 +170,6 @@ class TrainingConfig(AppBaseModel):
     )
 
     # Used ONLY when data_source == 'postgres'
-    """dataset_id: int | None = Field(
-        default=None,
-        description="AIDataSet.id in PostgreSQL (required for postgres mode).",
-    )"""
-
     dataset_ids: List[int] | None = Field(
         default=None,
         description="List of AIDataSet.id values in PostgreSQL (required for postgres mode).",
@@ -257,9 +251,6 @@ class TrainingConfig(AppBaseModel):
     num_epochs: int = Field(default=35, ge=1)
     batch_size: int = Field(default=32, ge=1)
 
-    # val_split: float = Field(default=0.2, ge=0.0, le=1.0)
-    # test_split: float = Field(default=0.1, ge=0.0, le=1.0)
-
     lr_head: float = Field(default=1e-3, gt=0)
     lr_backbone: float = Field(default=1e-4, gt=0)
 
@@ -286,10 +277,6 @@ class TrainingConfig(AppBaseModel):
     # -------------------------------------------------------------------------
     updated_at: AwareDatetime = Field(default_factory=_now_utc)
 
-    save_bucket_snapshot: bool = Field(
-        default=False, description="If True, save bucket snapshot for this run."
-    )
-
     # -------------------------------------------------------------------------
     # Serializer: ISO string for JSON metadata
     # -------------------------------------------------------------------------
@@ -307,7 +294,6 @@ class TrainingConfig(AppBaseModel):
     def to_ddict(self) -> TrainingConfigDataDict:
         # AppBaseModel.model_dump() already excludes source_file + created_at
         # but we also want to ensure Path fields are rendered as strings.
-        # data = self.model_dump()
         data = self.model_dump(mode="json")
 
         # In case json encoders don’t stringify Paths in your environment,
@@ -340,18 +326,6 @@ class TrainingConfig(AppBaseModel):
         if isinstance(v, str):
             return Path(os.path.expandvars(v)).expanduser()
         raise TypeError("Expected Path | str | None")
-
-    """ for paths we commented this
-    @classmethod
-    def _coerce_checkpoint_to_path(cls, v: object) -> Path | None:
-        if v is None or v == "":
-            return None
-        if isinstance(v, Path):
-            return v.expanduser()
-        if isinstance(v, str):
-            return Path(v).expanduser()
-        raise TypeError("backbone_checkpoint must be a Path, str, or None")
-    """
 
     @field_validator("backbone_checkpoint", mode="before")
     @classmethod
@@ -393,7 +367,6 @@ class TrainingConfig(AppBaseModel):
         # 2) training_root default
         if self.training_root is None:
             self.training_root = self.base_dir / "data" / "model_training"
-            # self.training_root = self.training_root.resolve()
 
         # 3) child dirs defaults
         if self.checkpoints_dir is None:
@@ -409,11 +382,7 @@ class TrainingConfig(AppBaseModel):
             for d in (self.training_root, self.checkpoints_dir, self.runs_dir):
                 d.mkdir(parents=True, exist_ok=True)
 
-        # 5) Validate split ratios (must leave room for training set)
-        # if self.val_split + self.test_split >= 1.0:
-        #    raise ValueError("val_split + test_split must be < 1.0")
-
-        # 6) Validate checkpoint if provided
+        # 5) Validate checkpoint if provided
         if self.backbone_checkpoint is not None:
             ckpt = self.backbone_checkpoint.expanduser().resolve()
             if not ckpt.is_file():

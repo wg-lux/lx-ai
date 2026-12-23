@@ -16,6 +16,7 @@ from lx_ai.integrations.endoreg_db.database import (
 
 from lx_ai.utils.data_loader_for_model_training import (
     build_image_multilabel_dataset,
+    validate_label_rows,
 )
 from lx_ai.ai_model_split.bucket_integrity_checker import verify_bucket_integrity
 from lx_ai.ai_model_split.video_bucket_allocator import (
@@ -26,20 +27,6 @@ from lx_ai.ai_model_split.split_sanity_checker import verify_split_disjointness
 from lx_dtypes.models.base.app_base_model.pydantic.AppBaseModel import AppBaseModel
 from lx_ai.utils.temporal_frame_sampler import sample_annotations_temporally
 
-"""if TYPE_CHECKING:
-    from pydantic import BaseModel as _TypedBaseModel
-
-    class AppBaseModel(_TypedBaseModel):  # type: ignore[misc]
-        model_config = ConfigDict(arbitrary_types_allowed=True)
-else:
-    from lx_dtypes.models.base_models.base_model import AppBaseModel"""
-
-
-# -----------------------------------------------------------------------------
-# Defaults you gave (can be overridden from CLI or function arguments)
-# -----------------------------------------------------------------------------
-# DEFAULT_IMAGE_DIR = Path("/home/admin/dev/legacy_images/images")
-# DEFAULT_JSONL_PATH = Path("/home/admin/dev/legacy_images/legacy_img_dicts.jsonl")
 
 DEFAULT_IMAGE_DIR = Path(
     os.getenv("LEGACY_IMAGE_DIR", "data/legacy_images/images")
@@ -180,32 +167,7 @@ class ImageMultilabelDataset(AppBaseModel):
                 f"Got frame_ids={len(self.frame_ids)}, old_examination_ids={len(self.old_examination_ids)}, samples={n}"
             )
 
-        c = len(self.label_vectors[0])
-        if c <= 0:
-            raise ValueError("label_vectors must have at least one label column (C>0)")
-
-        for i, (vec, mask) in enumerate(zip(self.label_vectors, self.label_masks)):
-            if len(vec) != c:
-                raise ValueError(
-                    f"label_vectors[{i}] length mismatch: expected {c}, got {len(vec)}"
-                )
-            if len(mask) != c:
-                raise ValueError(
-                    f"label_masks[{i}] length mismatch: expected {c}, got {len(mask)}"
-                )
-
-            for j, m in enumerate(mask):
-                if m not in (0, 1):
-                    raise ValueError(f"label_masks[{i}][{j}] must be 0|1, got {m!r}")
-
-            for j, x in enumerate(vec):
-                if x is None:
-                    continue
-                if x not in (0, 1):
-                    raise ValueError(
-                        f"label_vectors[{i}][{j}] must be 0|1|None, got {x!r}"
-                    )
-
+        validate_label_rows(self.label_vectors, self.label_masks)
         return self
 
     def to_ddict(self) -> ImageMultilabelDatasetDataDict:
@@ -342,15 +304,7 @@ def build_dataset_for_training(
     *,
     config: TrainingConfig,
 ) -> ImageMultilabelDatasetDataDict:
-    """
-    Replacement for old Django build_dataset_for_training(dataset, labelset=None)
-
-    In lx-ai we don't have DB models yet:
-      - dataset/labelset are accepted for future compatibility but ignored for now
-      - data is loaded from JSONL + IMAGE_DIR
-
-    Returns dict with same keys as old system.
-    """
+    """Load the selected source and validate its persistent video-based split."""
     if config.data_source == "jsonl":
         ds_model, _ = _build_from_legacy_jsonl(
             image_dir=DEFAULT_IMAGE_DIR,
@@ -360,61 +314,10 @@ def build_dataset_for_training(
             require_existing_files=True,
         )
         ds = ds_model.to_ddict()
-        label_names = [
-            str(lbl.get("name", "<unnamed>"))
-            if isinstance(lbl, dict)
-            else str(getattr(lbl, "name", "<unnamed>"))
-            for lbl in ds["labels"]
-        ]
-        assign_res = assign_buckets_with_persistent_video_registry(
-            config=config,
-            video_ids=ds["video_ids"],
-            dataset_ids_per_frame=ds["dataset_ids_per_frame"],
-            label_vectors=ds["label_vectors"],
-            label_masks=ds["label_masks"],
-            label_names=label_names,
-        )
-
-        train_idx = assign_res["train_indices"]
-        val_idx = assign_res["val_indices"]
-        test_idx = assign_res["test_indices"]
-        bucket_ids = assign_res["bucket_ids_per_sample"]
-        bucket_sizes = assign_res["bucket_sizes"]
-        role_sizes = assign_res["role_sizes"]
-
-        verify_bucket_integrity(
-            frame_ids=ds["frame_ids"],
-            old_examination_ids=ds["old_examination_ids"],
-            bucket_ids=bucket_ids,
-            video_ids=ds["video_ids"],
-        )
-
-        verify_split_disjointness(
-            train_indices=train_idx,
-            val_indices=val_idx,
-            test_indices=test_idx,
-        )
-
-        ds["train_indices"] = train_idx
-        ds["val_indices"] = val_idx
-        ds["test_indices"] = test_idx
-        ds["bucket_policy"] = config.bucket_policy.to_meta()
-        ds["bucket_sizes"] = bucket_sizes
-        ds["role_sizes"] = role_sizes
-        ds["bucket_ids_per_sample"] = bucket_ids
-        ds["bucket_map"] = assign_res["bucket_map"]
-        ds["annotation_positive_count"] = 0
-        ds["annotation_negative_count"] = 0
-        ds["allocation_diagnostics"] = assign_res["diagnostics"]
-
-        return ds
-
-    if config.data_source == "postgres":
-        all_annotations = []
+        pos = neg = 0
+    elif config.data_source == "postgres":
+        annotations = []
         repository = get_database_repository()
-        """annotations = load_annotations_from_postgres(
-            dataset_id=config.dataset_id
-        )"""
         for ds_id in config.dataset_ids:
             anns = repository.get_annotations(ds_id)
 
@@ -450,13 +353,11 @@ def build_dataset_for_training(
                     overwrite=getattr(frame_materialization, "overwrite", False),
                 )
 
-            all_annotations.extend(anns)
+            annotations.extend(anns)
 
-        annotations = all_annotations
         raw_values = [a.get("value") for a in annotations]
         pos = sum(1 for v in raw_values if v is not None and bool(v))
         neg = sum(1 for v in raw_values if v is not None and not bool(v))
-        # print(f"[ANNOTATIONS] positives={pos} negatives={neg}")
 
         labelset = repository.get_labelset(
             labelset_id=config.labelset_id,
@@ -470,78 +371,51 @@ def build_dataset_for_training(
             treat_unlabeled_as_negative=config.treat_unlabeled_as_negative,
         )
 
-        # NEW: compute immutable split indices once, here (dataset building stage)
-        label_names = [
-            str(lbl.get("name", "<unnamed>"))
-            if isinstance(lbl, dict)
-            else str(getattr(lbl, "name", "<unnamed>"))
-            for lbl in ds["labels"]
-        ]
+    else:
+        raise ValueError(f"Unknown data_source={config.data_source!r}")
 
-        assign_res = assign_buckets_with_persistent_video_registry(
-            config=config,
-            video_ids=ds["video_ids"],
-            dataset_ids_per_frame=ds["dataset_ids_per_frame"],
-            label_vectors=ds["label_vectors"],
-            label_masks=ds["label_masks"],
-            label_names=label_names,
-        )
+    label_names = [
+        str(lbl.get("name", "<unnamed>"))
+        if isinstance(lbl, dict)
+        else str(getattr(lbl, "name", "<unnamed>"))
+        for lbl in ds["labels"]
+    ]
 
-        train_idx = assign_res["train_indices"]
-        val_idx = assign_res["val_indices"]
-        test_idx = assign_res["test_indices"]
-        bucket_ids = assign_res["bucket_ids_per_sample"]
-        bucket_sizes = assign_res["bucket_sizes"]
-        role_sizes = assign_res["role_sizes"]
+    assign_res = assign_buckets_with_persistent_video_registry(
+        config=config,
+        video_ids=ds["video_ids"],
+        dataset_ids_per_frame=ds["dataset_ids_per_frame"],
+        label_vectors=ds["label_vectors"],
+        label_masks=ds["label_masks"],
+        label_names=label_names,
+    )
 
-        verify_bucket_integrity(
-            frame_ids=ds["frame_ids"],
-            old_examination_ids=ds["old_examination_ids"],
-            bucket_ids=bucket_ids,
-            video_ids=ds["video_ids"],
-        )
+    verify_bucket_integrity(
+        frame_ids=ds["frame_ids"],
+        old_examination_ids=ds["old_examination_ids"],
+        bucket_ids=assign_res["bucket_ids_per_sample"],
+        video_ids=ds["video_ids"],
+    )
 
-        verify_split_disjointness(
-            train_indices=train_idx,
-            val_indices=val_idx,
-            test_indices=test_idx,
-        )
+    verify_split_disjointness(
+        train_indices=assign_res["train_indices"],
+        val_indices=assign_res["val_indices"],
+        test_indices=assign_res["test_indices"],
+    )
 
-        # ---------------------------------------------------------
-        # SPLIT SUMMARY (NEW - DEBUG / VISIBILITY)
-        # ---------------------------------------------------------
-        """from lx_ai.utils.logging_utils import subsection, table_header
+    ds["train_indices"] = assign_res["train_indices"]
+    ds["val_indices"] = assign_res["val_indices"]
+    ds["test_indices"] = assign_res["test_indices"]
+    ds["bucket_policy"] = config.bucket_policy.to_meta()
+    ds["bucket_sizes"] = assign_res["bucket_sizes"]
+    ds["role_sizes"] = assign_res["role_sizes"]
+    ds["bucket_ids_per_sample"] = assign_res["bucket_ids_per_sample"]
+    ds["bucket_map"] = assign_res["bucket_map"]
+    ds["annotation_positive_count"] = pos
+    ds["annotation_negative_count"] = neg
+    ds["allocation_diagnostics"] = assign_res["diagnostics"]
 
-        subsection("SPLIT SUMMARY")
-
-        n_total = len(train_idx) + len(val_idx) + len(test_idx)
-
-        def pct(n: int) -> float:
-            return 100.0 * n / n_total if n_total > 0 else 0.0
-
-        table_header("Split", "Samples", "Percentage")
-
-        print(f"{'Train':<12} {len(train_idx):<10d} {pct(len(train_idx)):>6.1f} %")
-        print(f"{'Validation':<12} {len(val_idx):<10d} {pct(len(val_idx)):>6.1f} %")
-        print(f"{'Test':<12} {len(test_idx):<10d} {pct(len(test_idx)):>6.1f} %")
-        print("-" * 60)
-        print(f"{'Total':<12} {n_total:<10d} {100.0:>6.1f} %")"""
-
-        ds["train_indices"] = train_idx
-        ds["val_indices"] = val_idx
-        ds["test_indices"] = test_idx
-        ds["bucket_policy"] = config.bucket_policy.to_meta()
-        ds["bucket_sizes"] = bucket_sizes
-        ds["role_sizes"] = role_sizes
-        ds["bucket_ids_per_sample"] = bucket_ids
-        ds["bucket_map"] = assign_res["bucket_map"]
-        ds["annotation_positive_count"] = pos if config.data_source == "postgres" else 0
-        ds["annotation_negative_count"] = neg if config.data_source == "postgres" else 0
-        ds["allocation_diagnostics"] = assign_res["diagnostics"]
-
-        return ds
-
-    raise ValueError(f"Unknown data_source={config.data_source!r}")
+    return ds
 
 
 def load_labelset(config, labelset_id: int, labelset_version: int):

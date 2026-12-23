@@ -3,10 +3,11 @@ from __future__ import annotations
 
 import json
 import random
+from collections import defaultdict
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, TypedDict, cast
 
-import numpy as np
 import torch
 from torch.optim.lr_scheduler import CosineAnnealingLR
 from torch.utils.data import DataLoader
@@ -22,6 +23,9 @@ from lx_ai.utils.data_loader_for_model_input import build_dataset_for_training
 from lx_ai.ai_model.model_backbones import create_multilabel_model
 from lx_ai.ai_model.losses import compute_class_weights, focal_loss_with_mask
 from lx_ai.ai_model_matrics.metrics import (
+    MetricsResult,
+    PosOnlyMetrics,
+    PosOnlyPerLabelResult,
     compute_metrics,
     compute_pos_only_metrics,
     compute_pos_only_metrics_per_label,
@@ -81,7 +85,7 @@ def _label_has_version(lbl: Any, version: int) -> bool:
 
     label_sets = _get(lbl, "label_sets", None)
     if isinstance(label_sets, list):
-        for ls in cast(List[Any], label_sets):
+        for ls in label_sets:
             v = _get(ls, "version", None)
             if isinstance(v, int) and v == version:
                 return True
@@ -163,40 +167,21 @@ def groupwise_split_indices_by_examination(
     val_g = group_ids[n_train : n_train + n_val]
     test_g = group_ids[n_train + n_val :]
 
-    train_idx: List[int] = []
-    val_idx: List[int] = []
-    test_idx: List[int] = []
-
-    for gid in train_g:
-        train_idx.extend(groups[gid])
-    for gid in val_g:
-        val_idx.extend(groups[gid])
-    for gid in test_g:
-        test_idx.extend(groups[gid])
-
-    train_idx.sort()
-    val_idx.sort()
-    test_idx.sort()
+    def indices(group: Sequence[object]) -> List[int]:
+        return sorted(i for gid in group for i in groups[gid])
 
     subsection("DATASET SPLIT (GROUP-WISE BY old_examination_id)")
-
-    table_header("Split", "Groups", "Percentage")
-
-    total = n_groups
-    train_n = len(train_g)
-    val_n = len(val_g)
-    test_n = len(test_g)
-
-    def _pct(x: int) -> float:
-        return 100.0 * x / total if total > 0 else 0.0
-
-    print(f"{'Train':<12} {train_n:<10d} {_pct(train_n):>6.1f} %")
-    print(f"{'Validation':<12} {val_n:<10d} {_pct(val_n):>6.1f} %")
-    print(f"{'Test':<12} {test_n:<10d} {_pct(test_n):>6.1f} %")
+    _print_split_counts("Groups", len(train_g), len(val_g), len(test_g), n_groups)
     print("-" * 80)
-    print(f"{'Total':<12} {total:<10d} {100.0:>6.1f} %")
+    print(f"{'Total':<12} {n_groups:<10d} {100.0:>6.1f} %")
+    return indices(train_g), indices(val_g), indices(test_g)
 
-    return train_idx, val_idx, test_idx
+
+def _print_split_counts(unit: str, train: int, val: int, test: int, total: int) -> None:
+    table_header("Split", unit, "Percentage")
+    for name, count in (("Train", train), ("Validation", val), ("Test", test)):
+        pct = 100.0 * count / total if total else 0.0
+        print(f"{name:<12} {count:<10d} {pct:>6.1f} %")
 
 
 def _print_dataset_source_summary(
@@ -205,8 +190,6 @@ def _print_dataset_source_summary(
     frame_ids: List[int],
     annotators_per_frame: List[List[Any]],
 ) -> None:
-    from collections import defaultdict
-
     subsection("DATASET SOURCE SUMMARY")
 
     if not dataset_ids_per_frame or not video_ids:
@@ -291,13 +274,9 @@ def _print_split_summary(
 
     n_total = len(train_indices) + len(val_indices) + len(test_indices)
 
-    def pct(n: int) -> float:
-        return 100.0 * n / n_total if n_total > 0 else 0.0
-
-    table_header("Split", "Samples", "Percentage")
-    print(f"{'Train':<12} {len(train_indices):<10d} {pct(len(train_indices)):>6.1f} %")
-    print(f"{'Validation':<12} {len(val_indices):<10d} {pct(len(val_indices)):>6.1f} %")
-    print(f"{'Test':<12} {len(test_indices):<10d} {pct(len(test_indices)):>6.1f} %")
+    _print_split_counts(
+        "Samples", len(train_indices), len(val_indices), len(test_indices), n_total
+    )
     soft_line(width=60)
     print(f"{'Total':<12} {n_total:<10d} {100.0:>6.1f} %")
 
@@ -351,7 +330,8 @@ def _print_allocation_diagnostics(
         table_header(
             "Bucket", "Total", "Frames", "Videos", "Pos", "Neg", "Known", "Dataset"
         )
-        for row in entry.get("candidate_breakdowns", []):
+        candidate_breakdowns = entry.get("candidate_breakdowns", [])
+        for row in candidate_breakdowns:
             print(
                 f"{row['bucket_id']:<12}"
                 f"{row['total_score']:<12.6f}"
@@ -363,26 +343,13 @@ def _print_allocation_diagnostics(
                 f"{row['dataset_score']:<12.6f}"
             )
 
-        """best = sorted(
-            entry.get("candidate_breakdowns", []),
-            key=lambda x: (x["total_score"], x["bucket_id"]),
-        )[0]
-
         decision_subsection("Decision")
-        kv("Selected bucket", best["bucket_id"])
-        kv("Winning score", f"{best['total_score']:.6f}")
-        kv("Reason", "Minimum total score after simulating this video in every bucket")
-        soft_line()"""
-        # changed
-        candidate_breakdowns = entry.get("candidate_breakdowns", [])
-
         if candidate_breakdowns:
             best = min(
                 candidate_breakdowns,
                 key=lambda x: (x["total_score"], x["bucket_id"]),
             )
 
-            decision_subsection("Decision")
             kv("Selected bucket", best["bucket_id"])
             kv("Winning score", f"{best['total_score']:.6f}")
             kv(
@@ -390,7 +357,6 @@ def _print_allocation_diagnostics(
                 "Minimum total score after simulating this video in every bucket",
             )
         else:
-            decision_subsection("Decision")
             kv("Selected bucket", "N/A")
             kv("Winning score", "N/A")
             kv("Reason", "No candidate bucket scores available in diagnostics")
@@ -409,6 +375,24 @@ def _print_allocation_diagnostics(
         print(f"{row['bucket_id']:<12}{row['frames']:<12}{row['videos']:<12}")
 
 
+@dataclass
+class _LabelSupport:
+    positive: int = 0
+    negative: int = 0
+    known: int = 0
+    unknown: int = 0
+
+    def add(self, value: int | None, known: bool) -> None:
+        if not known:
+            self.unknown += 1
+            return
+        self.known += 1
+        if value == 1:
+            self.positive += 1
+        elif value == 0:
+            self.negative += 1
+
+
 def _print_dataset_video_label_support(
     *,
     dataset_ids_per_frame: List[int],
@@ -417,8 +401,6 @@ def _print_dataset_video_label_support(
     label_masks: List[List[int]],
     labels_any: Sequence[Any],
 ) -> None:
-    from collections import defaultdict
-
     if (
         not dataset_ids_per_frame
         or not video_ids
@@ -428,108 +410,47 @@ def _print_dataset_video_label_support(
     ):
         return
 
-    num_labels = len(labels_any)
+    def empty_counts() -> List[_LabelSupport]:
+        return [_LabelSupport() for _ in labels_any]
 
-    dataset_label_pos: Dict[int, List[int]] = defaultdict(lambda: [0] * num_labels)
-    dataset_label_neg: Dict[int, List[int]] = defaultdict(lambda: [0] * num_labels)
-    dataset_label_known: Dict[int, List[int]] = defaultdict(lambda: [0] * num_labels)
-    dataset_label_unknown: Dict[int, List[int]] = defaultdict(lambda: [0] * num_labels)
-
-    video_label_pos: Dict[tuple[int, int], List[int]] = defaultdict(
-        lambda: [0] * num_labels
-    )
-    video_label_neg: Dict[tuple[int, int], List[int]] = defaultdict(
-        lambda: [0] * num_labels
-    )
-    video_label_known: Dict[tuple[int, int], List[int]] = defaultdict(
-        lambda: [0] * num_labels
-    )
-    video_label_unknown: Dict[tuple[int, int], List[int]] = defaultdict(
-        lambda: [0] * num_labels
-    )
-
-    dataset_to_videos: Dict[int, set[int]] = defaultdict(set)
-
-    for ds_id, vid_id, vec, mask in zip(
-        dataset_ids_per_frame,
-        video_ids,
-        label_vectors,
-        label_masks,
-    ):
-        dataset_to_videos[ds_id].add(vid_id)
-
-        for j in range(num_labels):
-            is_known = int(mask[j]) == 1
-
-            if is_known:
-                dataset_label_known[ds_id][j] += 1
-                video_label_known[(ds_id, vid_id)][j] += 1
-
-                if vec[j] == 1:
-                    dataset_label_pos[ds_id][j] += 1
-                    video_label_pos[(ds_id, vid_id)][j] += 1
-                elif vec[j] == 0:
-                    dataset_label_neg[ds_id][j] += 1
-                    video_label_neg[(ds_id, vid_id)][j] += 1
-            else:
-                dataset_label_unknown[ds_id][j] += 1
-                video_label_unknown[(ds_id, vid_id)][j] += 1
-
-    subsection("DATASET LABEL SUPPORT")
-    for ds_id in sorted(dataset_to_videos.keys()):
-        print(_style(f"  Dataset {ds_id}", _BOLD, _MAGENTA))
+    def print_counts(counts: List[_LabelSupport]) -> None:
         table_header(
             "LabelIdx", "LabelName", "PosFrames", "NegFrames", "Known", "Unknown"
         )
-
-        for j, lbl in enumerate(labels_any):
-            pos_count = dataset_label_pos[ds_id][j]
-            neg_count = dataset_label_neg[ds_id][j]
-            known_count = dataset_label_known[ds_id][j]
-            unknown_count = dataset_label_unknown[ds_id][j]
-
+        for j, count in enumerate(counts):
             print(
-                f"{j:<12}"
-                f"{_label_name(lbl):<20}"
-                f"{pos_count:<12}"
-                f"{neg_count:<12}"
-                f"{known_count:<12}"
-                f"{unknown_count:<12}"
+                f"{j:<12}{_label_name(labels_any[j]):<20}"
+                f"{count.positive:<12}{count.negative:<12}"
+                f"{count.known:<12}{count.unknown:<12}"
             )
-
         print("─" * 80)
 
-    subsection("VIDEO LABEL SUPPORT BY DATASET")
-    for ds_id in sorted(dataset_to_videos.keys()):
-        print(_style(f"  Dataset {ds_id}", _BOLD, _MAGENTA))
+    dataset_counts: Dict[int, List[_LabelSupport]] = defaultdict(empty_counts)
+    video_counts: Dict[tuple[int, int], List[_LabelSupport]] = defaultdict(empty_counts)
+    dataset_to_videos: Dict[int, set[int]] = defaultdict(set)
+    for ds_id, vid_id, vec, mask in zip(
+        dataset_ids_per_frame, video_ids, label_vectors, label_masks
+    ):
+        dataset_to_videos[ds_id].add(vid_id)
+        by_dataset = dataset_counts[ds_id]
+        by_video = video_counts[ds_id, vid_id]
+        for j in range(len(labels_any)):
+            known = int(mask[j]) == 1
+            value = vec[j] if known else None
+            by_dataset[j].add(value, known)
+            by_video[j].add(value, known)
 
+    subsection("DATASET LABEL SUPPORT")
+    for ds_id in sorted(dataset_to_videos):
+        print(_style(f"  Dataset {ds_id}", _BOLD, _MAGENTA))
+        print_counts(dataset_counts[ds_id])
+
+    subsection("VIDEO LABEL SUPPORT BY DATASET")
+    for ds_id in sorted(dataset_to_videos):
+        print(_style(f"  Dataset {ds_id}", _BOLD, _MAGENTA))
         for vid_id in sorted(dataset_to_videos[ds_id]):
             print(_style(f"    Video {vid_id}", _BOLD, _CYAN))
-            table_header(
-                "LabelIdx",
-                "LabelName",
-                "PosFrames",
-                "NegFrames",
-                "Known",
-                "Unknown",
-            )
-
-            for j, lbl in enumerate(labels_any):
-                pos_count = video_label_pos[(ds_id, vid_id)][j]
-                neg_count = video_label_neg[(ds_id, vid_id)][j]
-                known_count = video_label_known[(ds_id, vid_id)][j]
-                unknown_count = video_label_unknown[(ds_id, vid_id)][j]
-
-                print(
-                    f"{j:<12}"
-                    f"{_label_name(lbl):<20}"
-                    f"{pos_count:<12}"
-                    f"{neg_count:<12}"
-                    f"{known_count:<12}"
-                    f"{unknown_count:<12}"
-                )
-
-            print("─" * 80)
+            print_counts(video_counts[ds_id, vid_id])
 
 
 def _tensor_row_as_floats(x: torch.Tensor, max_items: int = 12) -> List[float]:
@@ -537,8 +458,7 @@ def _tensor_row_as_floats(x: torch.Tensor, max_items: int = 12) -> List[float]:
     Pylance-friendly conversion for debug printing (avoids Tensor.tolist() Unknown warnings).
     """
     arr = x.detach().to("cpu").flatten().numpy()
-    out = [float(v) for v in cast(np.ndarray, arr)[:max_items]]
-    return out
+    return [float(v) for v in arr[:max_items]]
 
 
 def _has_any_known_negative(targets: torch.Tensor, masks: torch.Tensor) -> bool:
@@ -547,12 +467,54 @@ def _has_any_known_negative(targets: torch.Tensor, masks: torch.Tensor) -> bool:
     return bool(((m == 1) & (t == 0)).any().item())
 
 
+def _print_per_label_metrics(
+    split: str,
+    labels_any: Sequence[Any],
+    metrics: MetricsResult | None,
+    positive_metrics: PosOnlyPerLabelResult | None,
+) -> None:
+    if metrics is not None:
+        subsection(f"{split} PER-LABEL METRICS")
+        table_header("Label", "Prec", "Rec", "F1", "Support")
+
+        for j, stats in enumerate(metrics["per_label"]):
+            name = _label_name(labels_any[j])
+            p = stats["precision"]
+            r = stats["recall"]
+            f = stats["f1"]
+            sup = stats["support"]
+
+            if p is None:
+                print(f"{name:20s} {'N/A':>8} {'N/A':>8} {'N/A':>8} {sup:8d}")
+            else:
+                print(f"{name:20s} {p:8.4f} {r:8.4f} {f:8.4f} {sup:8d}")
+
+        print("-" * 60)
+
+    elif positive_metrics is not None:
+        subsection(f"{split} PER-LABEL METRICS (POSITIVES-ONLY)")
+        table_header("Label", "Recall+", "MeanProb+", "PosSup", "Known", "Unknown")
+
+        for j, pos_stats in enumerate(positive_metrics["per_label"]):
+            name = _label_name(labels_any[j])
+            r = pos_stats["recall_pos"]
+            mp = pos_stats["mean_prob_pos"]
+            ps = pos_stats["positive_support"]
+            kc = pos_stats["known_count"]
+            uc = pos_stats["unknown_count"]
+
+            if r is None or mp is None:
+                print(f"{name:20s} {'N/A':>8} {'N/A':>10} {ps:8d} {kc:8d} {uc:8d}")
+            else:
+                print(f"{name:20s} {r:8.4f} {mp:10.4f} {ps:8d} {kc:8d} {uc:8d}")
+
+        print("-" * 80)
+
+
 def train_gastronet_multilabel(config: TrainingConfig) -> TrainResult:
     data = build_dataset_for_training(config=config)
-    # image_paths: List[str] = data["image_paths"]
 
-    image_paths_str: List[str] = cast(List[str], data["image_paths"])
-    image_paths: List[Path] = [Path(p) for p in image_paths_str]
+    image_paths = [Path(p) for p in data["image_paths"]]
 
     label_vectors: List[List[Optional[int]]] = data["label_vectors"]
     label_masks: List[List[int]] = data["label_masks"]
@@ -562,16 +524,12 @@ def train_gastronet_multilabel(config: TrainingConfig) -> TrainResult:
     old_exam_ids: List[Optional[int]] = data.get(
         "old_examination_ids", [None] * len(image_paths)
     )
-    dataset_ids_per_frame: List[int] = cast(
-        List[int], data.get("dataset_ids_per_frame", [])
-    )
-    video_ids: List[int] = cast(List[int], data.get("video_ids", []))
-    annotators_per_frame: List[List[Any]] = cast(
-        List[List[Any]], data.get("annotators_per_frame", [])
-    )
-    train_indices = cast(List[int], data["train_indices"])
-    val_indices = cast(List[int], data["val_indices"])
-    test_indices = cast(List[int], data["test_indices"])
+    dataset_ids_per_frame: List[int] = data.get("dataset_ids_per_frame", [])
+    video_ids: List[int] = data.get("video_ids", [])
+    annotators_per_frame: List[List[Any]] = data.get("annotators_per_frame", [])
+    train_indices = data["train_indices"]
+    val_indices = data["val_indices"]
+    test_indices = data["test_indices"]
 
     (
         label_vectors,
@@ -588,9 +546,7 @@ def train_gastronet_multilabel(config: TrainingConfig) -> TrainResult:
 
     annotation_positive_count = int(data.get("annotation_positive_count", 0))
     annotation_negative_count = int(data.get("annotation_negative_count", 0))
-    allocation_diagnostics = cast(
-        Dict[str, Any], data.get("allocation_diagnostics", {})
-    )
+    allocation_diagnostics = data.get("allocation_diagnostics", {})
 
     _print_annotation_summary(
         pos_count=annotation_positive_count,
@@ -629,9 +585,9 @@ def train_gastronet_multilabel(config: TrainingConfig) -> TrainResult:
 
     subsection("BUCKET SPLIT POLICY")
 
-    bucket_policy = cast(Dict[str, Any], data.get("bucket_policy", {}))
-    bucket_sizes = cast(Dict[str, int], data.get("bucket_sizes", {}))
-    role_sizes = cast(Dict[str, int], data.get("role_sizes", {}))
+    bucket_policy = data.get("bucket_policy", {})
+    bucket_sizes = data.get("bucket_sizes", {})
+    role_sizes = data.get("role_sizes", {})
 
     kv("Num buckets", bucket_policy.get("num_buckets", "N/A"))
     kv("Validation buckets", bucket_policy.get("validation_buckets", []))
@@ -667,8 +623,8 @@ def train_gastronet_multilabel(config: TrainingConfig) -> TrainResult:
     # Fallback to old frame/exam hashing only for backward compatibility.
     # ---------------------------------------------------------
 
-    bucket_map = cast(Dict[str, int], data.get("bucket_map", {}))
-    bucket_ids_per_sample = cast(List[int], data.get("bucket_ids_per_sample", []))
+    bucket_map = data.get("bucket_map", {})
+    bucket_ids_per_sample = data.get("bucket_ids_per_sample", [])
 
     if not bucket_map or not bucket_ids_per_sample:
         bucket_map = {}
@@ -679,108 +635,39 @@ def train_gastronet_multilabel(config: TrainingConfig) -> TrainResult:
                 frame_id=fid,
                 old_examination_id=exam_id,
             )
-            bucket_id = compute_bucket(key, num_buckets)
-            bucket_map[key] = bucket_id
-
-    # ---------------------------------------------------------
-    # OPTIONAL SNAPSHOT SAVE
-    # ---------------------------------------------------------
-
-    # save_choice = input("\nDo you want to save bucket snapshot? (y/n): ").strip().lower()
+            bucket_map[key] = compute_bucket(key, num_buckets)
 
     if config.save_bucket_snapshot:
-        if bucket_ids_per_sample:
-            train_bucket_ids = sorted({bucket_ids_per_sample[i] for i in train_indices})
-            val_bucket_ids = sorted({bucket_ids_per_sample[i] for i in val_indices})
-            test_bucket_ids = sorted({bucket_ids_per_sample[i] for i in test_indices})
-        else:
-            train_bucket_ids = sorted(
+
+        def buckets(indices: List[int]) -> List[int]:
+            if bucket_ids_per_sample:
+                return sorted({bucket_ids_per_sample[i] for i in indices})
+            return sorted(
                 {
                     bucket_map[build_bucket_key(frame_ids[i], old_exam_ids[i])]
-                    for i in train_indices
-                }
-            )
-            val_bucket_ids = sorted(
-                {
-                    bucket_map[build_bucket_key(frame_ids[i], old_exam_ids[i])]
-                    for i in val_indices
-                }
-            )
-            test_bucket_ids = sorted(
-                {
-                    bucket_map[build_bucket_key(frame_ids[i], old_exam_ids[i])]
-                    for i in test_indices
+                    for i in indices
                 }
             )
 
         save_bucket_snapshot(
             bucket_map=bucket_map,
-            train_buckets=train_bucket_ids,
-            val_buckets=val_bucket_ids,
-            test_buckets=test_bucket_ids,
+            train_buckets=buckets(train_indices),
+            val_buckets=buckets(val_indices),
+            test_buckets=buckets(test_indices),
             dataset_ids=config.dataset_ids,
             bucket_policy=config.bucket_policy.to_meta(),
         )
 
-    # Apply unlabeled semantics
+    # MultiLabelDatasetSpec requires None exactly where mask == 0.
     if config.treat_unlabeled_as_negative:
-        for i in range(len(label_vectors)):
-            vec = label_vectors[i]
-            new_vec: List[Optional[int]] = []
-            new_mask: List[int] = []
-            for x in vec:
-                if x is None:
-                    new_vec.append(0)
-                    new_mask.append(1)
-                else:
-                    new_vec.append(int(x))
-                    new_mask.append(1)
-            label_vectors[i] = new_vec
-            label_masks[i] = new_mask
+        for i, vec in enumerate(label_vectors):
+            label_vectors[i] = [0 if x is None else int(x) for x in vec]
+            label_masks[i] = [1] * len(vec)
     else:
-        # Keep UNKNOWN labels as None (mask=0). Do NOT convert None -> 0 here,
-        # because MultiLabelDatasetSpec enforces None <-> mask==0 semantics.
-        cleaned_vectors: List[List[Optional[int]]] = []
-        cleaned_masks: List[List[int]] = []
-
-        for vec in label_vectors:
-            v2: List[Optional[int]] = []
-            m2: List[int] = []
-
-            for x in vec:
-                if x is None:
-                    v2.append(None)
-                    m2.append(0)
-                else:
-                    v2.append(int(x))
-                    m2.append(1)
-
-            cleaned_vectors.append(v2)
-            cleaned_masks.append(m2)
-
-        label_vectors = cleaned_vectors
-        label_masks = cleaned_masks
-        """cleaned_vectors: List[List[Optional[int]]] = []
-        cleaned_masks: List[List[int]] = []
-        for vec, mask in zip(label_vectors, label_masks):
-            v2: List[Optional[int]] = []
-            m2: List[int] = []
-            for x, ms in zip(vec, mask):
-                if x is None:
-                    v2.append(0)
-                    m2.append(0)
-                else:
-                    v2.append(int(x))
-                    m2.append(int(ms))
-            cleaned_vectors.append(v2)
-            cleaned_masks.append(m2)
-        label_vectors = cleaned_vectors
-        label_masks = cleaned_masks"""
-
-    ##
-    # ---------------------------------------------------------
-    # DATA VALIDATION REPORT (industry + research friendly)
-    # ---------------------------------------------------------
+        label_vectors = [
+            [None if x is None else int(x) for x in vec] for vec in label_vectors
+        ]
+        label_masks = [[int(x is not None) for x in vec] for vec in label_vectors]
 
     reports_dir = Path(config.runs_dir) / f"dataset_{config.dataset_uuid}_reports"
     json_path, label_csv, exam_csv = write_data_validation_report(
@@ -805,21 +692,6 @@ def train_gastronet_multilabel(config: TrainingConfig) -> TrainResult:
     kv("Label CSV", label_csv)
     kv("Exam CSV", exam_csv)
 
-    ##
-
-    # Split
-    """train_indices, val_indices, test_indices = groupwise_split_indices_by_examination(
-        frame_ids=frame_ids,
-        old_examination_ids=old_exam_ids,
-        val_split=config.val_split,
-        test_split=config.test_split,
-        seed=config.random_seed,
-    )
-    train_indices = cast(List[int], data["train_indices"])
-    val_indices = cast(List[int], data["val_indices"])
-    test_indices = cast(List[int], data["test_indices"])"""
-
-    # Build specs (Pylance OK because MultiLabelDatasetSpec.image_paths is Sequence[Path])
     full_spec = MultiLabelDatasetSpec(
         image_paths=image_paths,
         label_vectors=label_vectors,
@@ -828,61 +700,32 @@ def train_gastronet_multilabel(config: TrainingConfig) -> TrainResult:
     )
     full_ds = EndoMultiLabelDataset(full_spec)
 
-    def _subset_spec(
-        spec: MultiLabelDatasetSpec, indices: List[int]
-    ) -> MultiLabelDatasetSpec:
-        ip = [str(spec.image_paths[i]) for i in indices]
-        lv = [spec.label_vectors[i] for i in indices]
-        lm = [spec.label_masks[i] for i in indices]
-        return MultiLabelDatasetSpec(
-            image_paths=ip,
-            label_vectors=lv,
-            label_masks=lm,
-            image_size=spec.image_size,
+    def subset(indices: List[int]) -> EndoMultiLabelDataset:
+        spec = MultiLabelDatasetSpec(
+            image_paths=[full_spec.image_paths[i] for i in indices],
+            label_vectors=[full_spec.label_vectors[i] for i in indices],
+            label_masks=[full_spec.label_masks[i] for i in indices],
+            image_size=full_spec.image_size,
         )
+        return EndoMultiLabelDataset(spec)
 
-    # train_ds = EndoMultiLabelDataset(_subset_spec(full_spec, train_indices))
-    # val_ds = EndoMultiLabelDataset(_subset_spec(full_spec, val_indices))
-    # test_ds = EndoMultiLabelDataset(_subset_spec(full_spec, test_indices))
-
-    train_ds = EndoMultiLabelDataset(_subset_spec(full_spec, train_indices))
-
-    val_ds = None
-    if len(val_indices) > 0:
-        val_ds = EndoMultiLabelDataset(_subset_spec(full_spec, val_indices))
-
-    test_ds = None
-    if len(test_indices) > 0:
-        test_ds = EndoMultiLabelDataset(_subset_spec(full_spec, test_indices))
-
-    train_loader = DataLoader(
-        train_ds,
-        batch_size=config.batch_size,
-        shuffle=True,
-        num_workers=4,
-        pin_memory=True,
-    )
-    # val_loader = DataLoader(val_ds, batch_size=config.batch_size, shuffle=False, num_workers=4, pin_memory=True)
-    # test_loader = DataLoader(test_ds, batch_size=config.batch_size, shuffle=False, num_workers=4, pin_memory=True)
-    val_loader = None
-    if val_ds is not None:
-        val_loader = DataLoader(
-            val_ds,
+    def loader(
+        dataset: EndoMultiLabelDataset, *, shuffle: bool = False
+    ) -> DataLoader[Any]:
+        return DataLoader(
+            dataset,
             batch_size=config.batch_size,
-            shuffle=False,
+            shuffle=shuffle,
             num_workers=4,
             pin_memory=True,
         )
 
-    test_loader = None
-    if test_ds is not None:
-        test_loader = DataLoader(
-            test_ds,
-            batch_size=config.batch_size,
-            shuffle=False,
-            num_workers=4,
-            pin_memory=True,
-        )
+    train_ds = subset(train_indices)
+    val_ds = subset(val_indices) if val_indices else None
+    test_ds = subset(test_indices) if test_indices else None
+    train_loader = loader(train_ds, shuffle=True)
+    val_loader = loader(val_ds) if val_ds is not None else None
+    test_loader = loader(test_ds) if test_ds is not None else None
 
     # Device
     if config.device == "auto":
@@ -932,11 +775,77 @@ def train_gastronet_multilabel(config: TrainingConfig) -> TrainResult:
         warmup_epochs = 0
         print("[LR] No scheduler.")
 
+    def batch_loss(
+        logits: torch.Tensor, targets: torch.Tensor, masks: torch.Tensor
+    ) -> torch.Tensor:
+        return focal_loss_with_mask(
+            logits=logits,
+            targets=targets,
+            masks=masks,
+            class_weights=class_weights,
+            alpha=config.alpha_focal,
+            gamma=config.gamma_focal,
+        )
+
+    def evaluate(
+        batches: DataLoader[Any], *, validation: bool
+    ) -> tuple[
+        float, MetricsResult | None, PosOnlyMetrics | None, PosOnlyPerLabelResult | None
+    ]:
+        model.eval()
+        loss_sum = 0.0
+        predictions: List[torch.Tensor] = []
+        targets: List[torch.Tensor] = []
+        masks: List[torch.Tensor] = []
+        with torch.no_grad():
+            for imgs, y, m in batches:
+                imgs = imgs.to(device, non_blocking=True)
+                y = y.to(device, non_blocking=True)
+                m = m.to(device, non_blocking=True)
+                logits = model(imgs)
+                loss_sum += float(batch_loss(logits, y, m).item())
+                predictions.append(logits)
+                targets.append(y)
+                masks.append(m)
+
+        mean_loss = loss_sum / max(len(predictions), 1)
+        logits = torch.cat(predictions, dim=0)
+        all_targets = torch.cat(targets, dim=0)
+        all_masks = torch.cat(masks, dim=0)
+        if config.treat_unlabeled_as_negative or _has_any_known_negative(
+            all_targets, all_masks
+        ):
+            metrics = compute_metrics(logits, all_targets, all_masks, threshold=0.5)
+            return mean_loss, metrics, None, None
+
+        if validation:
+            subsection("WARNING")
+            print(
+                "  No known negatives in validation (mask==1 & target==0 never occurs)."
+            )
+            print(
+                "  Precision/Accuracy/F1 are not meaningful in positives-only evaluation."
+            )
+        else:
+            subsection("WARNING (TEST)")
+            print("  No known negatives in test set.")
+            print(
+                "  Precision/Accuracy/F1 are not meaningful (positives-only evaluation)."
+            )
+        return (
+            mean_loss,
+            None,
+            compute_pos_only_metrics(logits, all_targets, all_masks, threshold=0.5),
+            compute_pos_only_metrics_per_label(
+                logits, all_targets, all_masks, threshold=0.5
+            ),
+        )
+
     history: Dict[str, Any] = {"train_loss": [], "val_loss": [], "test_loss": None}
     # ------------------------------------------------------------------
-    # Best model tracking (based on validation F1)
+    # Track validation F1 or positives-only loss
     # ------------------------------------------------------------------
-    best_val_f1 = float("-inf")
+    best_score = float("-inf")
     best_epoch = None
     best_state_dict = None
 
@@ -961,14 +870,7 @@ def train_gastronet_multilabel(config: TrainingConfig) -> TrainResult:
 
             optimizer.zero_grad()
             logits = model(imgs)
-            loss = focal_loss_with_mask(
-                logits=logits,
-                targets=y,
-                masks=m,
-                class_weights=class_weights,
-                alpha=config.alpha_focal,
-                gamma=config.gamma_focal,
-            )
+            loss = batch_loss(logits, y, m)
             loss.backward()
             optimizer.step()
 
@@ -978,134 +880,13 @@ def train_gastronet_multilabel(config: TrainingConfig) -> TrainResult:
         train_loss = train_loss_sum / max(train_batches, 1)
         history["train_loss"].append(train_loss)
 
-        # Val
-        """if val_loader is None:
-
-            model.eval()
-            val_loss_sum = 0.0
-            val_batches = 0
-            val_logits: List[torch.Tensor] = []
-            val_targets: List[torch.Tensor] = []
-            val_masks: List[torch.Tensor] = []
-
-            with torch.no_grad():
-                for imgs, y, m in val_loader:
-                    imgs = imgs.to(device, non_blocking=True)
-                    y = y.to(device, non_blocking=True)
-                    m = m.to(device, non_blocking=True)
-
-                    logits = model(imgs)
-                    loss = focal_loss_with_mask(
-                        logits=logits,
-                        targets=y,
-                        masks=m,
-                        class_weights=class_weights,
-                        alpha=config.alpha_focal,
-                        gamma=config.gamma_focal,
-                    )
-                    val_loss_sum += float(loss.item())
-                    val_batches += 1
-                    val_logits.append(logits)
-                    val_targets.append(y)
-                    val_masks.append(m)
-
-        val_loss = val_loss_sum / max(val_batches, 1)
-        history["val_loss"].append(val_loss)
-
-        all_val_logits = torch.cat(val_logits, dim=0)
-        all_val_targets = torch.cat(val_targets, dim=0)
-        all_val_masks = torch.cat(val_masks, dim=0)
-
-        val_metrics: MetricsResult = compute_metrics(
-            logits=all_val_logits, targets=all_val_targets, masks=all_val_masks, threshold=0.5
-        )"""
-
-        # -------------------------
-        # Validation
-        # -------------------------
-        val_metrics = None
-        val_pos_metrics = None
-        val_pos_per_label_metrics = None
-
         if val_loader is not None:
-            model.eval()
-            val_loss_sum = 0.0
-            val_batches = 0
-            val_logits: List[torch.Tensor] = []
-            val_targets: List[torch.Tensor] = []
-            val_masks: List[torch.Tensor] = []
-
-            with torch.no_grad():
-                for imgs, y, m in val_loader:
-                    imgs = imgs.to(device, non_blocking=True)
-                    y = y.to(device, non_blocking=True)
-                    m = m.to(device, non_blocking=True)
-
-                    logits = model(imgs)
-                    loss = focal_loss_with_mask(
-                        logits=logits,
-                        targets=y,
-                        masks=m,
-                        class_weights=class_weights,
-                        alpha=config.alpha_focal,
-                        gamma=config.gamma_focal,
-                    )
-
-                    val_loss_sum += float(loss.item())
-                    val_batches += 1
-                    val_logits.append(logits)
-                    val_targets.append(y)
-                    val_masks.append(m)
-
-            val_loss = val_loss_sum / max(val_batches, 1)
+            val_loss, val_metrics, val_pos_metrics, val_pos_per_label_metrics = (
+                evaluate(val_loader, validation=True)
+            )
             history["val_loss"].append(val_loss)
-
-            all_val_logits = torch.cat(val_logits, dim=0)
-            all_val_targets = torch.cat(val_targets, dim=0)
-            all_val_masks = torch.cat(val_masks, dim=0)
-
-            """val_metrics = compute_metrics(
-                logits=all_val_logits,
-                targets=all_val_targets,
-                masks=all_val_masks,
-                threshold=0.5,
-            )"""
-            #
-            if (not config.treat_unlabeled_as_negative) and (
-                not _has_any_known_negative(all_val_targets, all_val_masks)
-            ):
-                subsection("WARNING")
-                print(
-                    "  No known negatives in validation (mask==1 & target==0 never occurs)."
-                )
-                print(
-                    "  Precision/Accuracy/F1 are not meaningful in positives-only evaluation."
-                )
-                val_pos_metrics = compute_pos_only_metrics(
-                    logits=all_val_logits,
-                    targets=all_val_targets,
-                    masks=all_val_masks,
-                    threshold=0.5,
-                )
-                val_pos_per_label_metrics = compute_pos_only_metrics_per_label(
-                    logits=all_val_logits,
-                    targets=all_val_targets,
-                    masks=all_val_masks,
-                    threshold=0.5,
-                )
-                val_metrics = None
-            else:
-                val_pos_metrics = None
-                val_pos_per_label_metrics = None
-                val_metrics = compute_metrics(
-                    logits=all_val_logits,
-                    targets=all_val_targets,
-                    masks=all_val_masks,
-                    threshold=0.5,
-                )
-
-            #
         else:
+            val_metrics = val_pos_metrics = val_pos_per_label_metrics = None
             history["val_loss"].append(None)
 
         subsection(f"EPOCH {epoch}/{config.num_epochs}")
@@ -1133,90 +914,40 @@ def train_gastronet_multilabel(config: TrainingConfig) -> TrainResult:
                 f"(validation disabled)"
             )
 
+        _print_per_label_metrics(
+            "VAL", labels_any, val_metrics, val_pos_per_label_metrics
+        )
+
+        # Maximize F1 with known negatives. For positives-only validation minimize loss.
         if val_metrics is not None:
-            subsection("VAL PER-LABEL METRICS")
-            table_header("Label", "Prec", "Rec", "F1", "Support")
-
-            for j, stats in enumerate(val_metrics["per_label"]):
-                name = _label_name(labels_any[j])
-                p = stats["precision"]
-                r = stats["recall"]
-                f = stats["f1"]
-                sup = stats["support"]
-
-                if p is None:
-                    print(f"{name:20s} {'N/A':>8} {'N/A':>8} {'N/A':>8} {sup:8d}")
-                else:
-                    print(f"{name:20s} {p:8.4f} {r:8.4f} {f:8.4f} {sup:8d}")
-
-            print("-" * 60)
-
-        elif val_pos_per_label_metrics is not None:
-            subsection("VAL PER-LABEL METRICS (POSITIVES-ONLY)")
-            table_header("Label", "Recall+", "MeanProb+", "PosSup", "Known", "Unknown")
-
-            for j, stats in enumerate(val_pos_per_label_metrics["per_label"]):
-                name = _label_name(labels_any[j])
-                r = stats["recall_pos"]
-                mp = stats["mean_prob_pos"]
-                ps = stats["positive_support"]
-                kc = stats["known_count"]
-                uc = stats["unknown_count"]
-
-                if r is None or mp is None:
-                    print(f"{name:20s} {'N/A':>8} {'N/A':>10} {ps:8d} {kc:8d} {uc:8d}")
-                else:
-                    print(f"{name:20s} {r:8.4f} {mp:10.4f} {ps:8d} {kc:8d} {uc:8d}")
-
-            print("-" * 80)
-
-        #
-
-        # -------------------------
-        # Track best validation F1
-        # -------------------------
-        # -------------------------
-        # Track best model
-        # - true mode: maximize val F1
-        # - false + positives-only: minimize val loss
-        # -------------------------
-        if val_metrics is not None:
-            current_f1 = float(val_metrics["f1"])
-            if current_f1 > best_val_f1:
-                best_val_f1 = current_f1
-                best_epoch = epoch
-                best_state_dict = {
-                    k: v.detach().cpu().clone() for k, v in model.state_dict().items()
-                }
-        elif (not config.treat_unlabeled_as_negative) and (val_pos_metrics is not None):
-            # Use val_loss for selection when F1 is meaningless
-            if best_epoch is None or float(val_loss) < best_val_f1:
-                best_val_f1 = float(val_loss)  # reusing variable to store best loss
-                best_epoch = epoch
-                best_state_dict = {
-                    k: v.detach().cpu().clone() for k, v in model.state_dict().items()
-                }
-                #
-
-        #
-
-        #
+            current = float(val_metrics["f1"])
+            improved = current > best_score
+        elif val_pos_metrics is not None:
+            current = float(val_loss)
+            improved = best_epoch is None or current < best_score
+        else:
+            continue
+        if improved:
+            best_score = current
+            best_epoch = epoch
+            best_state_dict = {
+                k: v.detach().cpu().clone() for k, v in model.state_dict().items()
+            }
 
     # ------------------------------------------------------------------
     # Restore best model (if validation was used)
     # ------------------------------------------------------------------
     if best_state_dict is not None:
         model.load_state_dict(best_state_dict)
-        #
         if config.treat_unlabeled_as_negative:
             print(
-                f"\n[MODEL SELECTION] Best validation F1 = {best_val_f1:.4f} "
+                f"\n[MODEL SELECTION] Best validation F1 = {best_score:.4f} "
                 f"at epoch {best_epoch}. Restored best model."
             )
         else:
             print(
                 f"\n[MODEL SELECTION] Positives-only eval: selected epoch {best_epoch} "
-                f"with best val_loss={best_val_f1:.6f}. Restored best model."
+                f"with best val_loss={best_score:.6f}. Restored best model."
             )
     else:
         print("\n[MODEL SELECTION] No validation split. Using last epoch model.")
@@ -1224,85 +955,15 @@ def train_gastronet_multilabel(config: TrainingConfig) -> TrainResult:
     # -------------------------
     # Test
     # -------------------------
-    history["test_loss"] = None
-    test_metrics = None
-    test_pos_per_label_metrics = None
-    test_pos_metrics = None
-
     if test_loader is not None:
-        model.eval()
-        test_loss_sum = 0.0
-        test_batches = 0
-        test_logits: List[torch.Tensor] = []
-        test_targets: List[torch.Tensor] = []
-        test_masks: List[torch.Tensor] = []
-
-        with torch.no_grad():
-            for imgs, y, m in test_loader:
-                imgs = imgs.to(device, non_blocking=True)
-                y = y.to(device, non_blocking=True)
-                m = m.to(device, non_blocking=True)
-
-                logits = model(imgs)
-                loss = focal_loss_with_mask(
-                    logits=logits,
-                    targets=y,
-                    masks=m,
-                    class_weights=class_weights,
-                    alpha=config.alpha_focal,
-                    gamma=config.gamma_focal,
-                )
-
-                test_loss_sum += float(loss.item())
-                test_batches += 1
-                test_logits.append(logits)
-                test_targets.append(y)
-                test_masks.append(m)
-
-        test_loss = test_loss_sum / max(test_batches, 1)
+        test_loss, test_metrics, test_pos_metrics, test_pos_per_label_metrics = (
+            evaluate(test_loader, validation=False)
+        )
         history["test_loss"] = test_loss
-        all_test_logits = torch.cat(test_logits, dim=0)
-        all_test_targets = torch.cat(test_targets, dim=0)
-        all_test_masks = torch.cat(test_masks, dim=0)
-
-        #
-        #
-        if (not config.treat_unlabeled_as_negative) and (
-            not _has_any_known_negative(all_test_targets, all_test_masks)
-        ):
-            subsection("WARNING (TEST)")
-            print("  No known negatives in test set.")
-            print(
-                "  Precision/Accuracy/F1 are not meaningful (positives-only evaluation)."
-            )
-
-            test_metrics = None
-            test_pos_metrics = compute_pos_only_metrics(
-                logits=all_test_logits,
-                targets=all_test_targets,
-                masks=all_test_masks,
-                threshold=0.5,
-            )
-            test_pos_per_label_metrics = compute_pos_only_metrics_per_label(
-                logits=all_test_logits,
-                targets=all_test_targets,
-                masks=all_test_masks,
-                threshold=0.5,
-            )
-        else:
-            test_pos_metrics = None
-            test_pos_per_label_metrics = None
-            test_metrics = compute_metrics(
-                logits=all_test_logits,
-                targets=all_test_targets,
-                masks=all_test_masks,
-                threshold=0.5,
-            )
     else:
+        test_metrics = test_pos_metrics = test_pos_per_label_metrics = None
         print("[TEST] Skipped (no test split)")
 
-    # test_loss = test_loss_sum / max(test_batches, 1)
-    # history["test_loss"] = test_loss
     if history["test_loss"] is not None:
         print(f"[TEST] test_loss={history['test_loss']:.4f}")
 
@@ -1324,42 +985,9 @@ def train_gastronet_multilabel(config: TrainingConfig) -> TrainResult:
     else:
         print("  Test skipped.")
 
-    if test_metrics is not None:
-        subsection("TEST PER-LABEL METRICS")
-        table_header("Label", "Prec", "Rec", "F1", "Support")
-
-        for j, stats in enumerate(test_metrics["per_label"]):
-            name = _label_name(labels_any[j])
-            p = stats["precision"]
-            r = stats["recall"]
-            f = stats["f1"]
-            sup = stats["support"]
-
-            if p is None:
-                print(f"{name:20s} {'N/A':>8} {'N/A':>8} {'N/A':>8} {sup:8d}")
-            else:
-                print(f"{name:20s} {p:8.4f} {r:8.4f} {f:8.4f} {sup:8d}")
-
-        print("-" * 60)
-
-    elif test_pos_per_label_metrics is not None:
-        subsection("TEST PER-LABEL METRICS (POSITIVES-ONLY)")
-        table_header("Label", "Recall+", "MeanProb+", "PosSup", "Known", "Unknown")
-
-        for j, stats in enumerate(test_pos_per_label_metrics["per_label"]):
-            name = _label_name(labels_any[j])
-            r = stats["recall_pos"]
-            mp = stats["mean_prob_pos"]
-            ps = stats["positive_support"]
-            kc = stats["known_count"]
-            uc = stats["unknown_count"]
-
-            if r is None or mp is None:
-                print(f"{name:20s} {'N/A':>8} {'N/A':>10} {ps:8d} {kc:8d} {uc:8d}")
-            else:
-                print(f"{name:20s} {r:8.4f} {mp:10.4f} {ps:8d} {kc:8d} {uc:8d}")
-
-        print("-" * 80)
+    _print_per_label_metrics(
+        "TEST", labels_any, test_metrics, test_pos_per_label_metrics
+    )
 
     # Save
     runs_dir = Path(config.runs_dir)
@@ -1375,12 +1003,12 @@ def train_gastronet_multilabel(config: TrainingConfig) -> TrainResult:
         if config.treat_unlabeled_as_negative:
             print(
                 f"[SAVE] Saved BEST model from epoch {best_epoch} "
-                f"(val_f1={best_val_f1:.4f})"
+                f"(val_f1={best_score:.4f})"
             )
         else:
             print(
                 f"[SAVE] Saved BEST model from epoch {best_epoch} "
-                f"(best_val_loss={best_val_f1:.6f})"
+                f"(best_val_loss={best_score:.6f})"
             )
     else:
         print("[SAVE] Saved last epoch model (no validation available)")

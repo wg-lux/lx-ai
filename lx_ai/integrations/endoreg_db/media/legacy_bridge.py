@@ -143,43 +143,6 @@ def _assert_dev_plaintext_video_ready(
     return canonical_hash
 
 
-'''@contextmanager
-def _validated_processed_video_path(
-    video: VideoFile,
-) -> Iterator[Path]:
-    """
-    Select the permitted media workflow and validate the
-    artifact before making it available for extraction.
-    """
-
-    dev_path = _resolve_dev_plaintext_video(video)
-
-    if dev_path is not None:
-        canonical_hash = _assert_dev_plaintext_video_ready(
-            video,
-            dev_path,
-        )
-
-        print(
-            "[FRAME MATERIALIZATION] "
-            f"Development plaintext video={video.pk}"
-        )
-
-        print(
-            "[FRAME MATERIALIZATION] "
-            f"Content integrity verified: {canonical_hash}"
-        )
-
-        yield dev_path
-        return
-
-    # Preserve the existing encrypted/production workflow.
-    assert_video_media_export_ready(video)
-
-    with plaintext_processed_video_path(video) as source_path:
-        yield source_path'''
-
-
 @contextmanager
 def _validated_processed_video_path(
     video: VideoFile,
@@ -279,22 +242,6 @@ def _field_file_is_encrypted(
     return bool(
         source_path and source_path.exists() and _path_is_encrypted(source_path)
     )
-
-
-"""def _field_file_is_encrypted(video: VideoFile, source_path: Path | None) -> bool:
-    processed_file = getattr(video, "processed_file", None)
-    storage = getattr(processed_file, "storage", None)
-
-    if processed_file and storage and hasattr(storage, "is_encrypted"):
-        try:
-            return bool(storage.is_encrypted(processed_file.name))
-        except (OSError, ValueError, NotImplementedError):
-            # Fall back to checking the local file's encryption header.
-            pass
-
-    return bool(
-        source_path and source_path.exists() and _path_is_encrypted(source_path)
-    )"""
 
 
 def _encryption_key_configured() -> bool:
