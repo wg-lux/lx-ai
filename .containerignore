@@ -1,0 +1,16 @@
+**
+!cluster/Containerfile
+!pyproject.toml
+!uv.lock
+!README.md
+!LICENSE
+!config/*.py
+!lx_ai/
+!lx_ai/**/
+lx_ai/**/*.*
+!lx_ai/**/*.py
+!lx_ai/*.py
+**/__pycache__/
+**/.env*
+**/secrets/
+**/data/

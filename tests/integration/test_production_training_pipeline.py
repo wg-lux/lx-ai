@@ -15,7 +15,6 @@ import pytest
 import torch
 import yaml
 from PIL import Image
-from torch.utils.data import DataLoader
 
 from lx_ai.ai_model_config.config import TrainingConfig
 from lx_ai.ai_model_split.video_bucket_registry import VideoBucketRegistry
@@ -195,6 +194,7 @@ def make_config(root: Path, closed_world: bool):
         "freeze_backbone": True,
         "num_epochs": 1,
         "batch_size": 2,
+        "loader_workers": 0,
         "lr_head": 0.001,
         "lr_backbone": 0.0001,
         "gamma_focal": 2.0,
@@ -539,20 +539,6 @@ def test_complete_training_pipeline(
     # ========================================================
     # ACTUAL PYTORCH TRAINING
     # ========================================================
-
-    # Disable multiprocessing only for test portability.
-
-    def single_process_dataloader(*args, **kwargs):
-        kwargs["num_workers"] = 0
-        kwargs["pin_memory"] = False
-
-        return DataLoader(*args, **kwargs)
-
-    monkeypatch.setattr(
-        trainer,
-        "DataLoader",
-        single_process_dataloader,
-    )
 
     real_model_factory = trainer.create_multilabel_model
 

@@ -632,7 +632,7 @@ def assign_buckets_with_persistent_video_registry(
 
     num_buckets = int(config.bucket_policy.num_buckets)
     registry_path = (
-        Path(config.training_root) / "bucket_registry" / "video_bucket_registry.json"
+        config.resolved_training_root / "bucket_registry" / "video_bucket_registry.json"
     )
     registry = VideoBucketRegistry.load(path=registry_path, num_buckets=num_buckets)
 
@@ -699,6 +699,13 @@ def assign_buckets_with_persistent_video_registry(
         else:
             assigned_bucket_by_video[v.video_key] = int(existing)
             old_videos.append(v)
+
+    if config.frozen_registry and new_videos:
+        raise ValueError("Frozen bucket registry is missing training videos")
+    if any(
+        not 0 <= bucket < num_buckets for bucket in assigned_bucket_by_video.values()
+    ):
+        raise ValueError("Invalid bucket in video registry")
 
     diagnostics["existing_videos"] = [
         {
@@ -829,7 +836,8 @@ def assign_buckets_with_persistent_video_registry(
         registry.set(v.video_key, best_bucket)
         _add_video_to_bucket_stats(bucket_stats[best_bucket], v)
 
-    registry.save()
+    if not config.frozen_registry:
+        registry.save()
 
     diagnostics["final_assignments"] = [
         {
@@ -854,25 +862,15 @@ def assign_buckets_with_persistent_video_registry(
         for idx, st in enumerate(bucket_stats)
     ]
 
-    """_print_final_video_bucket_assignments(
-        videos=all_videos,
-        assigned_bucket_by_video=assigned_bucket_by_video,
-    )"""
-
-    """_print_bucket_balance_summary(
-        bucket_stats=bucket_stats,
-        label_names=label_names,
-    )"""
-
     bucket_ids_per_sample: List[int] = []
     bucket_map: Dict[str, int] = dict(sorted(assigned_bucket_by_video.items()))
 
     for vid in video_ids:
         video_key = _build_video_key(int(vid))
-        b = assigned_bucket_by_video.get(video_key)
-        if b is None:
+        assigned_bucket = assigned_bucket_by_video.get(video_key)
+        if assigned_bucket is None:
             raise RuntimeError(f"Missing bucket assignment for video_key={video_key}")
-        bucket_ids_per_sample.append(int(b))
+        bucket_ids_per_sample.append(assigned_bucket)
 
     train_idx: List[int] = []
     val_idx: List[int] = []

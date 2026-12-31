@@ -31,7 +31,7 @@ def save_bucket_snapshot(
     train_buckets: list[int],
     val_buckets: list[int],
     test_buckets: list[int],
-    dataset_ids: list[int],
+    dataset_ids: list[int] | None,
     bucket_policy: dict[str, Any],
 ) -> None:
     """

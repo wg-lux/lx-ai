@@ -167,6 +167,16 @@ def focal_loss_with_mask(
     if cfg.use_class_weights and class_weights is not None:
         _require_class_weights(class_weights, num_labels=c)
 
+    return _focal(logits, targets, masks, class_weights, cfg)
+
+
+def _focal(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    masks: torch.Tensor,
+    class_weights: Optional[torch.Tensor],
+    cfg: FocalLossConfig,
+) -> torch.Tensor:
     prob: torch.Tensor = torch.sigmoid(logits).clamp(cfg.eps, 1.0 - cfg.eps)  # [B, C]
 
     # p_t: prob if y=1, (1-prob) if y=0
@@ -187,3 +197,22 @@ def focal_loss_with_mask(
 
     denom: torch.Tensor = masks.sum().clamp(min=1.0)
     return loss.sum() / denom
+
+
+class TrainingFocalLoss:
+    """Fixed label space and weights throughout an admitted training run."""
+
+    def __init__(self, weights: torch.Tensor, *, alpha: float, gamma: float):
+        _require_class_weights(weights, num_labels=weights.numel())
+        self.weights = weights
+        self.config = FocalLossConfig(alpha=alpha, gamma=gamma)
+
+    def __call__(
+        self, logits: torch.Tensor, targets: torch.Tensor, masks: torch.Tensor
+    ) -> torch.Tensor:
+        _require_2d("logits", logits)
+        _require_same_shape("logits", logits, "targets", targets)
+        _require_same_shape("logits", logits, "masks", masks)
+        if logits.shape[1] != self.weights.numel():
+            raise ValueError("Model outputs do not match training labels")
+        return _focal(logits.float(), targets, masks, self.weights, self.config)

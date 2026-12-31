@@ -3,7 +3,10 @@ from __future__ import annotations
 import os
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from lx_ai.ai_model_training.trainer_gastronet_multilabel import TrainResult
 
 # =============================================================================
 # DJANGO ENVIRONMENT SELECTION
@@ -78,7 +81,7 @@ from lx_ai.utils.path_diagnostics import (  # noqa: E402
 # TRAINER TYPE CONTRACT
 # =============================================================================
 
-TrainFunction = Callable[[TrainingConfig], dict[str, Any]]
+TrainFunction = Callable[[TrainingConfig], "TrainResult"]
 
 
 # =============================================================================
@@ -216,6 +219,11 @@ def main(
     kv("Device", cfg.device)
     kv("Seed", cfg.random_seed)
     kv("Epochs", cfg.num_epochs)
+    kv("Loader workers", cfg.loader_workers)
+    kv("Prefetch per worker", cfg.prefetch_factor if cfg.loader_workers else "off")
+    kv("Precision", "BF16 forward" if cfg.bf16 else "FP32")
+    kv("Reviewed labels only", cfg.reviewed_only)
+    kv("Frozen registry", cfg.frozen_registry)
     kv("Backbone checkpoint", cfg.backbone_checkpoint)
     kv("Total buckets", cfg.bucket_policy.num_buckets)
 
